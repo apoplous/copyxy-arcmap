@@ -1,0 +1,1450 @@
+# -*- coding: utf-8 -*-
+"""
+Copy XY - Native Lite
+ArcGIS Desktop 10.1 / Python 2.7
+Version 1.7.6
+
+Design goal:
+Keep the tool minimal and responsive.
+
+NO TKINTER.
+Only native ArcMap Python Add-In controls and native ArcMap message boxes.
+
+GIS DATA SAFETY
+---------------
+- arcpy.da.SearchCursor only
+- no edit session
+- no UpdateCursor
+- no delete / calculate / repair
+- no save back to feature data
+- source polygon data is always read-only
+- Show Vertices creates only a temporary point shapefile in Windows TEMP
+- Copy operations write only to the Windows clipboard
+"""
+
+import arcpy
+import pythonaddins
+import ctypes
+import os
+import tempfile
+import hashlib
+from ctypes import wintypes
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+# Session-only toggle. OFF by default.
+_include_distances = False
+
+
+
+def _message(text, title=u"Copy XY"):
+    pythonaddins.MessageBox(text, title, 0)
+
+
+def _selection_ids_from_desc(desc):
+    """
+    ArcGIS Desktop 10.1-compatible selection reader.
+
+    IMPORTANT:
+    ArcGIS 10.1 arcpy.mapping.Layer does not expose getSelectionSet().
+    We therefore read FIDSet directly from the Describe object that we already
+    created for the layer. This avoids both:
+      - an unsupported method call/exception per polygon layer, and
+      - a second Describe call.
+    """
+    fidset = getattr(desc, "FIDSet", "")
+    if fidset is None or str(fidset).strip() == "":
+        return []
+
+    return [
+        x.strip()
+        for x in str(fidset).replace(",", ";").split(";")
+        if x.strip()
+    ]
+
+
+def _find_single_selected_polygon():
+    """
+    Find exactly one selected polygon in the ACTIVE data frame.
+
+    Performance strategy for ArcGIS Desktop 10.1:
+    - scan only the active data frame
+    - exactly one Describe call per feature layer
+    - use that same Describe object's FIDSet for selection
+    - no unsupported getSelectionSet() call and therefore no exception fallback
+
+    Returns (layer, oid, geometry, describe).
+    """
+    mxd = arcpy.mapping.MapDocument("CURRENT")
+    df = mxd.activeDataFrame
+    selected = []
+
+    for lyr in arcpy.mapping.ListLayers(mxd, "", df):
+        try:
+            if not lyr.isFeatureLayer:
+                continue
+
+            desc = arcpy.Describe(lyr)
+
+            if not hasattr(desc, "shapeType"):
+                continue
+
+            if desc.shapeType.lower() != "polygon":
+                continue
+
+            selection_ids = _selection_ids_from_desc(desc)
+            if selection_ids:
+                selected.append((lyr, selection_ids, desc))
+
+        except:
+            # Ignore group/broken/non-feature layers.
+            pass
+
+    total = sum(len(item[1]) for item in selected)
+
+    if total == 0:
+        raise ValueError(
+            u"Δεν βρέθηκε επιλεγμένο πολύγωνο.\n\n"
+            u"Επιλέξτε ένα polygon με το Select Features."
+        )
+
+    if len(selected) != 1 or total != 1:
+        raise ValueError(
+            u"Πρέπει να είναι επιλεγμένο ακριβώς ένα πολύγωνο.\n\n"
+            u"Αυτή τη στιγμή βρέθηκαν {0} επιλεγμένα πολύγωνα.".format(total)
+        )
+
+    layer, selection_ids, desc = selected[0]
+    oid_field = desc.OIDFieldName
+
+    # READ ONLY. SearchCursor on a feature layer honors its current selection.
+    with arcpy.da.SearchCursor(layer, [oid_field, "SHAPE@"]) as cursor:
+        rows = list(cursor)
+
+    if len(rows) != 1:
+        raise RuntimeError(
+            u"Έλεγχος ασφαλείας: το ArcGIS επέστρεψε {0} εγγραφές αντί για 1.".format(
+                len(rows)
+            )
+        )
+
+    oid, geometry = rows[0]
+    return layer, oid, geometry, desc
+
+
+def _extract_vertices(geometry):
+    """
+    Conservative behavior:
+    single-part, single-ring polygons only.
+    """
+    if geometry is None:
+        raise ValueError(u"Η γεωμετρία του πολυγώνου είναι κενή.")
+
+    try:
+        if geometry.pointCount == 0:
+            raise ValueError(u"Η γεωμετρία του πολυγώνου είναι κενή.")
+    except AttributeError:
+        pass
+
+    if geometry.partCount != 1:
+        raise ValueError(
+            u"Το επιλεγμένο πολύγωνο είναι multipart.\n\n"
+            u"Για αποφυγή λάθους, αυτή η έκδοση δεν εξάγει multipart πολύγωνα."
+        )
+
+    part = geometry.getPart(0)
+    vertices = []
+    ring_separators = 0
+
+    for pt in part:
+        if pt is None:
+            ring_separators += 1
+        else:
+            vertices.append((pt.X, pt.Y))
+
+    if ring_separators > 0:
+        raise ValueError(
+            u"Το επιλεγμένο πολύγωνο έχει εσωτερικό δακτύλιο (τρύπα) "
+            u"ή περισσότερα rings.\n\n"
+            u"Για αποφυγή λάθους, αυτή η έκδοση δεν το εξάγει."
+        )
+
+    if len(vertices) < 3:
+        raise ValueError(u"Δεν βρέθηκαν αρκετές κορυφές.")
+
+    # ArcGIS polygons commonly repeat the first vertex at the end.
+    if len(vertices) > 1:
+        x0, y0 = vertices[0]
+        xn, yn = vertices[-1]
+
+        if abs(x0 - xn) < 1e-9 and abs(y0 - yn) < 1e-9:
+            vertices = vertices[:-1]
+
+    return vertices
+
+
+def _fmt_coord(value):
+    # Final version: coordinates are always shown/copied with 2 decimals.
+    return ("%.2f" % value).replace(".", ",")
+
+
+def _fmt_greek_number(value, decimals=2):
+    fmt = "%." + str(decimals) + "f"
+    raw = fmt % value
+    whole, frac = raw.split(".")
+
+    negative = whole.startswith("-")
+    if negative:
+        whole = whole[1:]
+
+    groups = []
+    while len(whole) > 3:
+        groups.insert(0, whole[-3:])
+        whole = whole[:-3]
+
+    groups.insert(0, whole)
+
+    result = ".".join(groups) + "," + frac
+
+    if negative:
+        result = "-" + result
+
+    return result
+
+
+
+
+# ---------------------------------------------------------------------------
+# Vertex names
+#
+# The polygon remains the single source of truth for geometry/order.
+# Optional display names come only from the editable temporary
+# "Copy XY Vertices" layer created by Show Vertices.
+# ---------------------------------------------------------------------------
+
+def _source_path(layer):
+    try:
+        return unicode(layer.dataSource)
+    except:
+        return unicode(layer.name)
+
+
+def _default_vertex_names(vertices):
+    return [unicode(i) for i in range(1, len(vertices) + 1)]
+
+
+def _is_copyxy_vertices_layer(lyr):
+    """
+    Identify Copy XY temporary vertex layers by:
+    - POINT_NO + POINT_NAME fields
+    - datasource inside Copy XY's dedicated Windows TEMP folder
+
+    Technical SRC fields are intentionally not stored anymore.
+    """
+    try:
+        if not lyr.isFeatureLayer:
+            return False
+    except:
+        return False
+
+    try:
+        field_names = set(
+            field.name.upper()
+            for field in arcpy.ListFields(lyr)
+        )
+    except:
+        return False
+
+    required = set([
+        "POINT_NO",
+        "POINT_NAME"
+    ])
+
+    if not required.issubset(field_names):
+        return False
+
+    try:
+        ds = unicode(lyr.dataSource).lower().replace("/", "\\")
+        temp_root = unicode(COPYXY_VERTICES_TEMP_DIR).lower().replace("/", "\\")
+        base_name = os.path.basename(ds)
+
+        return (
+            ds.startswith(temp_root + "\\")
+            and base_name.startswith("copyxy_v_")
+        )
+    except:
+        return False
+
+
+def _find_matching_vertex_layer(layer, oid):
+    """
+    Find the temporary vertex layer for the selected polygon.
+
+    Each source polygon has a deterministic TEMP shapefile path derived from:
+        source data path + OID
+
+    Therefore no SRC_PATH / SRC_OID fields are needed in the visible table.
+    """
+    mxd = arcpy.mapping.MapDocument("CURRENT")
+    df = mxd.activeDataFrame
+
+    expected = unicode(
+        _vertex_temp_path(layer, oid)
+    ).lower().replace("/", "\\")
+
+    for lyr in arcpy.mapping.ListLayers(mxd, "", df):
+        if not _is_copyxy_vertices_layer(lyr):
+            continue
+
+        try:
+            ds = unicode(lyr.dataSource).lower().replace("/", "\\")
+        except:
+            continue
+
+        if ds == expected:
+            return lyr
+
+    return None
+
+
+def _vertex_names_for_polygon(layer, oid, vertices):
+    """
+    Geometry/order always comes from the selected polygon.
+
+    If its matching temporary Copy XY Vertices layer exists, POINT_NAME is
+    read in POINT_NO order. Otherwise names safely fall back to 1,2,3,...
+
+    Blank POINT_NAME values fall back to their point number.
+    """
+    defaults = _default_vertex_names(vertices)
+    vertex_layer = _find_matching_vertex_layer(layer, oid)
+
+    if vertex_layer is None:
+        return defaults
+
+    names_by_no = {}
+
+    try:
+        with arcpy.da.SearchCursor(
+            vertex_layer,
+            ["POINT_NO", "POINT_NAME"]
+        ) as cursor:
+            for point_no, point_name in cursor:
+                try:
+                    number = int(point_no)
+                except:
+                    return defaults
+
+                if number < 1 or number > len(vertices):
+                    return defaults
+
+                if point_name is None or unicode(point_name).strip() == u"":
+                    value = unicode(number)
+                else:
+                    value = unicode(point_name).strip()
+
+                names_by_no[number] = value
+
+    except:
+        raise RuntimeError(
+            u"Δεν ήταν δυνατή η ανάγνωση των ονομάτων από το "
+            u"αντίστοιχο layer κορυφών.\n\n"
+            u"Αν έχετε ενεργό Edit Session, κάντε πρώτα "
+            u"Editor > Save Edits και ξαναδοκιμάστε."
+        )
+
+    if len(names_by_no) != len(vertices):
+        return defaults
+
+    for number in range(1, len(vertices) + 1):
+        if number not in names_by_no:
+            return defaults
+
+    return [
+        names_by_no[number]
+        for number in range(1, len(vertices) + 1)
+    ]
+
+
+
+def _build_all_text(vertices, names, include_distances):
+    if include_distances:
+        header = u"Σημείο\tX\tY\tΠλευρά\tΜήκος (m)"
+        sides = _side_values(vertices, names)
+    else:
+        header = u"Σημείο\tX\tY"
+        sides = None
+
+    lines = [header]
+
+    for index, item in enumerate(zip(names, vertices)):
+        name, xy = item
+        x, y = xy
+
+        if include_distances:
+            side_name, length_text = sides[index]
+            lines.append(
+                u"{0}\t{1}\t{2}\t{3}\t{4}".format(
+                    name,
+                    _fmt_coord(x),
+                    _fmt_coord(y),
+                    side_name,
+                    length_text
+                )
+            )
+        else:
+            lines.append(
+                u"{0}\t{1}\t{2}".format(
+                    name,
+                    _fmt_coord(x),
+                    _fmt_coord(y)
+                )
+            )
+
+    return u"\r\n".join(lines)
+
+
+def _set_clipboard_unicode(text):
+    if not isinstance(text, unicode):
+        text = unicode(text, "utf-8")
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalFree.restype = wintypes.HANDLE
+
+    data = text + u"\0"
+    size = len(data) * ctypes.sizeof(ctypes.c_wchar)
+
+    h_global = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
+
+    if not h_global:
+        raise RuntimeError(
+            u"Δεν ήταν δυνατή η δέσμευση μνήμης για το Clipboard."
+        )
+
+    locked = kernel32.GlobalLock(h_global)
+
+    if not locked:
+        kernel32.GlobalFree(h_global)
+        raise RuntimeError(
+            u"Δεν ήταν δυνατό το άνοιγμα της μνήμης Clipboard."
+        )
+
+    try:
+        ctypes.memmove(
+            locked,
+            ctypes.create_unicode_buffer(data),
+            size
+        )
+    finally:
+        kernel32.GlobalUnlock(h_global)
+
+    if not user32.OpenClipboard(None):
+        kernel32.GlobalFree(h_global)
+        raise RuntimeError(
+            u"Το Clipboard χρησιμοποιείται από άλλη εφαρμογή. Δοκιμάστε ξανά."
+        )
+
+    try:
+        user32.EmptyClipboard()
+
+        if not user32.SetClipboardData(CF_UNICODETEXT, h_global):
+            kernel32.GlobalFree(h_global)
+            raise RuntimeError(
+                u"Δεν ήταν δυνατή η αντιγραφή στο Clipboard."
+            )
+
+        h_global = None
+
+    finally:
+        user32.CloseClipboard()
+
+
+
+
+# Windows clipboard / GDI constants for vector table copy.
+CF_ENHMETAFILE = 14
+TRANSPARENT = 1
+PS_SOLID = 0
+FW_NORMAL = 400
+FW_BOLD = 700
+DEFAULT_CHARSET = 1
+OUT_DEFAULT_PRECIS = 0
+CLIP_DEFAULT_PRECIS = 0
+DEFAULT_QUALITY = 0
+FF_DONTCARE = 0
+WHITE_BRUSH = 0
+WHITE_PEN = 6
+BLACK_PEN = 7
+BLACK_BRUSH = 4
+LOGPIXELSX = 88
+LOGPIXELSY = 90
+NULL_PEN = 8
+MM_TEXT = 1
+HORZSIZE = 4
+VERTSIZE = 6
+HORZRES = 8
+VERTRES = 10
+
+
+class SIZE(ctypes.Structure):
+    _fields_ = [
+        ("cx", ctypes.c_long),
+        ("cy", ctypes.c_long)
+    ]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long)
+    ]
+
+
+def _side_values(vertices, names):
+    """
+    Return one (side_label, length_text) pair per vertex.
+
+    Keeping side and numeric length separate gives the vector table a true
+    right-aligned numeric distance column.
+    """
+    result = []
+    count = len(vertices)
+
+    for i in range(count):
+        x1, y1 = vertices[i]
+        x2, y2 = vertices[(i + 1) % count]
+
+        dx = x2 - x1
+        dy = y2 - y1
+        length = (dx * dx + dy * dy) ** 0.5
+
+        start_name = names[i]
+        end_name = names[(i + 1) % count]
+
+        result.append((
+            u"{0}-{1}".format(start_name, end_name),
+            ("%.2f" % length).replace(".", ",")
+        ))
+
+    return result
+
+
+def _table_rows(vertices, names, include_distances):
+    headers = [u"Σημείο", u"X", u"Y"]
+
+    if include_distances:
+        headers.extend([u"Πλευρά", u"Μήκος (m)"])
+        sides = _side_values(vertices, names)
+    else:
+        sides = None
+
+    rows = []
+
+    for i, (x, y) in enumerate(vertices):
+        row = [
+            names[i],
+            _fmt_coord(x),
+            _fmt_coord(y)
+        ]
+
+        if include_distances:
+            side_name, length_text = sides[i]
+            row.extend([side_name, length_text])
+
+        rows.append(row)
+
+    return headers, rows
+
+
+def _create_font(gdi32, height_px, bold=False):
+    weight = FW_BOLD if bold else FW_NORMAL
+
+    return gdi32.CreateFontW(
+        -int(height_px),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        DEFAULT_QUALITY,
+        FF_DONTCARE,
+        u"Arial"
+    )
+
+
+def _text_size(hdc, gdi32, text_value):
+    size = SIZE()
+    text_value = unicode(text_value)
+
+    if not gdi32.GetTextExtentPoint32W(
+        hdc,
+        text_value,
+        len(text_value),
+        ctypes.byref(size)
+    ):
+        return (len(text_value) * 8, 16)
+
+    return (size.cx, size.cy)
+
+
+def _draw_text_centered(hdc, gdi32, text_value, left, top, right, bottom):
+    text_value = unicode(text_value)
+    width, height = _text_size(hdc, gdi32, text_value)
+
+    x = left + max(3, int((right - left - width) / 2))
+    y = top + max(2, int((bottom - top - height) / 2))
+
+    gdi32.TextOutW(
+        hdc,
+        x,
+        y,
+        text_value,
+        len(text_value)
+    )
+
+
+def _draw_text_right(hdc, gdi32, text_value, left, top, right, bottom):
+    text_value = unicode(text_value)
+    width, height = _text_size(hdc, gdi32, text_value)
+
+    x = max(left + 3, right - width - 7)
+    y = top + max(2, int((bottom - top - height) / 2))
+
+    gdi32.TextOutW(
+        hdc,
+        x,
+        y,
+        text_value,
+        len(text_value)
+    )
+
+
+def _draw_text_left(hdc, gdi32, text_value, left, top, right, bottom):
+    text_value = unicode(text_value)
+    width, height = _text_size(hdc, gdi32, text_value)
+
+    x = left + 7
+    y = top + max(2, int((bottom - top - height) / 2))
+
+    gdi32.TextOutW(
+        hdc,
+        x,
+        y,
+        text_value,
+        len(text_value)
+    )
+
+
+def _fill_vector_box(hdc, gdi32, left, top, right, bottom):
+    """Fill a closed vector polygon with the selected brush and NULL_PEN.
+
+    Deliberately avoid Rectangle/EMR_RECTANGLE, including for border strips.
+    All grid edges are areas left between cell fills, not edge strokes.
+    """
+    points = (wintypes.POINT * 4)(
+        wintypes.POINT(left, top),
+        wintypes.POINT(right, top),
+        wintypes.POINT(right, bottom),
+        wintypes.POINT(left, bottom)
+    )
+    if not gdi32.Polygon(hdc, points, len(points)):
+        raise RuntimeError(u"Δεν ήταν δυνατή η σχεδίαση του vector πίνακα.")
+
+
+def _copy_vector_table_to_clipboard(vertices, names, include_distances):
+    """
+    Create a true bordered vector table as a Windows Enhanced Metafile (EMF)
+    and place it on the clipboard.
+
+    ArcMap can paste EMF graphics directly into Layout View. The pasted table
+    is a single movable/scalable graphic and no ArcMap layout element is
+    created or modified programmatically by this add-in.
+    """
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+
+    # Bind handles/pointers explicitly; ArcMap 10.1 itself is 32-bit.
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    gdi32.CreateEnhMetaFileW.argtypes = [
+        wintypes.HDC, wintypes.LPCWSTR, ctypes.POINTER(RECT), wintypes.LPCWSTR
+    ]
+    gdi32.CreateEnhMetaFileW.restype = wintypes.HDC
+    gdi32.CloseEnhMetaFile.argtypes = [wintypes.HDC]
+    gdi32.CloseEnhMetaFile.restype = wintypes.HANDLE
+    gdi32.CreateFontW.restype = wintypes.HFONT
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.GetStockObject.argtypes = [ctypes.c_int]
+    gdi32.GetStockObject.restype = wintypes.HGDIOBJ
+    gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetMapMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    gdi32.GetTextExtentPoint32W.argtypes = [
+        wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(SIZE)
+    ]
+    gdi32.TextOutW.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int
+    ]
+    gdi32.Polygon.argtypes = [
+        wintypes.HDC, ctypes.POINTER(wintypes.POINT), ctypes.c_int
+    ]
+    gdi32.Polygon.restype = wintypes.BOOL
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteEnhMetaFile.argtypes = [wintypes.HANDLE]
+
+    headers, rows = _table_rows(vertices, names, include_distances)
+
+    # Temporary screen DC is used only to measure text and define EMF scale.
+    screen_dc = user32.GetDC(None)
+    if not screen_dc:
+        raise RuntimeError(u"Δεν ήταν δυνατή η δημιουργία του πίνακα.")
+
+    emf_dc = None
+    emf_handle = None
+    font = None
+    font_bold = None
+    old_font = None
+
+    try:
+        # Create fonts for measurement.
+        font = _create_font(gdi32, 17, False)
+        font_bold = _create_font(gdi32, 17, True)
+        if not font or not font_bold:
+            raise RuntimeError(u"Δεν ήταν δυνατή η δημιουργία γραμματοσειράς.")
+
+        old_font = gdi32.SelectObject(screen_dc, font)
+
+        # Compute practical column widths from the actual content.
+        col_widths = []
+        padding_x = 18
+
+        for col_idx, header in enumerate(headers):
+            gdi32.SelectObject(screen_dc, font_bold)
+            max_width, _ = _text_size(screen_dc, gdi32, header)
+
+            gdi32.SelectObject(screen_dc, font)
+            for row in rows:
+                width, _ = _text_size(screen_dc, gdi32, row[col_idx])
+                if width > max_width:
+                    max_width = width
+
+            col_widths.append(max_width + padding_x)
+
+        row_height = 30
+        total_width = sum(col_widths)
+        total_height = row_height * (len(rows) + 1)
+
+        # Retain the existing canvas size. The fix is the vector primitive
+        # and full-grid fill construction below, not a larger safety margin.
+        canvas_margin = 4
+        table_left = canvas_margin
+        table_top = canvas_margin
+        canvas_width = total_width + (canvas_margin * 2)
+        canvas_height = total_height + (canvas_margin * 2)
+
+        # rclFrame is in 0.01 mm; MM_TEXT drawing uses reference-device pixels.
+        # Use the SAME device metrics that GDI stores in the EMF header,
+        # rather than assuming 96 DPI for an arbitrary screen DC.
+        width_mm = gdi32.GetDeviceCaps(screen_dc, HORZSIZE)
+        height_mm = gdi32.GetDeviceCaps(screen_dc, VERTSIZE)
+        width_px = gdi32.GetDeviceCaps(screen_dc, HORZRES)
+        height_px = gdi32.GetDeviceCaps(screen_dc, VERTRES)
+        if width_mm > 0 and width_px > 0:
+            frame_width = (canvas_width * width_mm * 100 + width_px - 1) // width_px
+        else:
+            dpi_x = max(1, gdi32.GetDeviceCaps(screen_dc, LOGPIXELSX) or 96)
+            frame_width = (canvas_width * 2540 + dpi_x - 1) // dpi_x
+        if height_mm > 0 and height_px > 0:
+            frame_height = (canvas_height * height_mm * 100 + height_px - 1) // height_px
+        else:
+            dpi_y = max(1, gdi32.GetDeviceCaps(screen_dc, LOGPIXELSY) or 96)
+            frame_height = (canvas_height * 2540 + dpi_y - 1) // dpi_y
+        frame = RECT(
+            0,
+            0,
+            frame_width,
+            frame_height
+        )
+
+        emf_dc = gdi32.CreateEnhMetaFileW(
+            screen_dc,
+            None,
+            ctypes.byref(frame),
+            u"Copy XY\0Coordinate Table\0\0"
+        )
+
+        if not emf_dc:
+            raise RuntimeError(u"Δεν ήταν δυνατή η δημιουργία του vector πίνακα.")
+
+        if not gdi32.SetMapMode(emf_dc, MM_TEXT):
+            raise RuntimeError(u"Δεν ήταν δυνατή η ρύθμιση του vector πίνακα.")
+
+        # Filled polygons only: white canvas, black table, white cell interiors.
+        # NULL_PEN means no grid line relies on a stroke at a bounding edge.
+        white_brush = gdi32.GetStockObject(WHITE_BRUSH)
+        black_brush = gdi32.GetStockObject(BLACK_BRUSH)
+        null_pen = gdi32.GetStockObject(NULL_PEN)
+        gdi32.SelectObject(emf_dc, null_pen)
+
+        gdi32.SelectObject(emf_dc, white_brush)
+        _fill_vector_box(
+            emf_dc, gdi32, 0, 0, canvas_width, canvas_height
+        )
+
+        gdi32.SelectObject(emf_dc, black_brush)
+        _fill_vector_box(
+            emf_dc, gdi32, table_left, table_top,
+            table_left + total_width, table_top + total_height
+        )
+
+        # Two-pixel outer border; adjacent one-pixel cell insets leave
+        # two-pixel internal separators as well. Text positions are unchanged.
+        cell_inset = 1
+        outer_inset = 2
+        last_col = len(headers) - 1
+        gdi32.SelectObject(emf_dc, white_brush)
+        for grid_row in range(len(rows) + 1):
+            top = table_top + grid_row * row_height
+            bottom = top + row_height
+            x = table_left
+            for col_idx, col_width in enumerate(col_widths):
+                right = x + col_width
+                _fill_vector_box(
+                    emf_dc, gdi32,
+                    x + (outer_inset if col_idx == 0 else cell_inset),
+                    top + (outer_inset if grid_row == 0 else cell_inset),
+                    right - (outer_inset if col_idx == last_col else cell_inset),
+                    bottom - (outer_inset if grid_row == len(rows) else cell_inset)
+                )
+                x = right
+
+        gdi32.SetBkMode(emf_dc, TRANSPARENT)
+        gdi32.SetTextColor(emf_dc, 0x000000)
+
+        # Header.
+        gdi32.SelectObject(emf_dc, font_bold)
+        x = table_left
+
+        for col_idx, header in enumerate(headers):
+            left = x
+            right = x + col_widths[col_idx]
+
+            header_top = table_top
+            header_bottom = table_top + row_height
+
+            _draw_text_centered(
+                emf_dc, gdi32, header,
+                left, header_top, right, header_bottom
+            )
+
+            x = right
+
+        # Data rows.
+        gdi32.SelectObject(emf_dc, font)
+
+        for row_idx, row in enumerate(rows):
+            top = table_top + (row_height * (row_idx + 1))
+            bottom = top + row_height
+            x = table_left
+
+            for col_idx, value in enumerate(row):
+                left = x
+                right = x + col_widths[col_idx]
+
+                if col_idx == 0:
+                    _draw_text_centered(
+                        emf_dc, gdi32, value,
+                        left, top, right, bottom
+                    )
+                elif col_idx in (1, 2):
+                    _draw_text_right(
+                        emf_dc, gdi32, value,
+                        left, top, right, bottom
+                    )
+                elif include_distances and col_idx in (3, 4):
+                    # Side and Length are visually paired columns.
+                    # Centering both is clearer in the compact layout table.
+                    _draw_text_centered(
+                        emf_dc, gdi32, value,
+                        left, top, right, bottom
+                    )
+                else:
+                    _draw_text_left(
+                        emf_dc, gdi32, value,
+                        left, top, right, bottom
+                    )
+
+                x = right
+
+        # Restore measurement DC font before deleting fonts.
+        gdi32.SelectObject(screen_dc, old_font)
+
+        emf_handle = gdi32.CloseEnhMetaFile(emf_dc)
+        emf_dc = None
+
+        if not emf_handle:
+            raise RuntimeError(u"Δεν ήταν δυνατή η ολοκλήρωση του vector πίνακα.")
+
+        # Clipboard takes ownership of the HENHMETAFILE on success.
+        if not user32.OpenClipboard(None):
+            raise RuntimeError(
+                u"Το Clipboard χρησιμοποιείται από άλλη εφαρμογή. Δοκιμάστε ξανά."
+            )
+
+        try:
+            user32.EmptyClipboard()
+
+            if not user32.SetClipboardData(CF_ENHMETAFILE, emf_handle):
+                raise RuntimeError(u"Δεν ήταν δυνατή η αντιγραφή του πίνακα.")
+
+            emf_handle = None
+
+        finally:
+            user32.CloseClipboard()
+
+    finally:
+        if emf_dc:
+            try:
+                temp = gdi32.CloseEnhMetaFile(emf_dc)
+                if temp:
+                    gdi32.DeleteEnhMetaFile(temp)
+            except:
+                pass
+
+        if emf_handle:
+            try:
+                gdi32.DeleteEnhMetaFile(emf_handle)
+            except:
+                pass
+
+        if screen_dc:
+            # Also release fonts when recording or clipboard transfer fails.
+            if old_font:
+                gdi32.SelectObject(screen_dc, old_font)
+            if font:
+                gdi32.DeleteObject(font)
+            if font_bold:
+                gdi32.DeleteObject(font_bold)
+            user32.ReleaseDC(None, screen_dc)
+
+
+def _copy_table(include_distances):
+    layer, oid, geometry, desc = _find_single_selected_polygon()
+    vertices = _extract_vertices(geometry)
+    names = _vertex_names_for_polygon(
+        layer,
+        oid,
+        vertices
+    )
+
+    _copy_vector_table_to_clipboard(
+        vertices,
+        names,
+        include_distances
+    )
+
+    _message(
+        u"Ο πίνακας αντιγράφηκε στο Clipboard.",
+        u"Copy XY"
+    )
+
+
+
+COPYXY_VERTICES_LAYER_NAME = "Copy XY Vertices"
+COPYXY_VERTICES_TEMP_DIR = os.path.join(tempfile.gettempdir(), "CopyXY_ArcMap")
+COPYXY_VERTICES_TEMPLATE = os.path.join(
+    os.path.dirname(__file__),
+    "Copy XY Vertices.lyr"
+)
+
+
+def _vertex_temp_basename(layer, oid):
+    key = (_source_path(layer) + u"|" + unicode(oid)).encode("utf-8")
+    digest = hashlib.md5(key).hexdigest()[:12]
+    return "copyxy_v_" + digest
+
+
+def _vertex_temp_path(layer, oid):
+    return os.path.join(
+        COPYXY_VERTICES_TEMP_DIR,
+        _vertex_temp_basename(layer, oid) + ".shp"
+    )
+
+
+def _vertex_display_name(layer, oid, multi):
+    if not multi:
+        return COPYXY_VERTICES_LAYER_NAME
+
+    try:
+        source_name = unicode(layer.name)
+    except:
+        source_name = u"Polygon"
+
+    return u"{0} - {1} - {2}".format(
+        COPYXY_VERTICES_LAYER_NAME,
+        source_name,
+        oid
+    )
+
+
+def _remove_vertex_layer_and_data(df, lyr):
+    data_source = None
+
+    try:
+        data_source = unicode(lyr.dataSource)
+    except:
+        pass
+
+    try:
+        arcpy.mapping.RemoveLayer(df, lyr)
+    except:
+        pass
+
+    if data_source:
+        try:
+            if arcpy.Exists(data_source):
+                arcpy.Delete_management(data_source)
+        except:
+            pass
+
+
+def _remove_all_vertex_layers(mxd, df):
+    """
+    Remove all temporary Copy XY vertex layers only.
+    """
+    for lyr in list(arcpy.mapping.ListLayers(mxd, "", df)):
+        if _is_copyxy_vertices_layer(lyr):
+            _remove_vertex_layer_and_data(df, lyr)
+
+
+def _remove_matching_vertex_layer(mxd, df, source_layer, oid):
+    """
+    Remove only the temporary layer belonging to one source polygon.
+    """
+    expected = unicode(
+        _vertex_temp_path(source_layer, oid)
+    ).lower().replace("/", "\\")
+
+    for lyr in list(arcpy.mapping.ListLayers(mxd, "", df)):
+        if not _is_copyxy_vertices_layer(lyr):
+            continue
+
+        try:
+            ds = unicode(lyr.dataSource).lower().replace("/", "\\")
+        except:
+            continue
+
+        if ds == expected:
+            _remove_vertex_layer_and_data(df, lyr)
+
+
+def _create_vertex_layer(keep_previous):
+    """
+    Show Vertices (False): clears all earlier Copy XY vertex layers.
+    Add Vertices  (True): keeps other polygons and refreshes only the current
+    polygon's temporary layer.
+
+    Source polygons remain read-only.
+    """
+    layer, oid, geometry, desc = _find_single_selected_polygon()
+    vertices = _extract_vertices(geometry)
+    names = _default_vertex_names(vertices)
+
+    mxd = arcpy.mapping.MapDocument("CURRENT")
+    df = mxd.activeDataFrame
+
+    if keep_previous:
+        _remove_matching_vertex_layer(mxd, df, layer, oid)
+    else:
+        _remove_all_vertex_layers(mxd, df)
+
+    spatial_ref = getattr(desc, "spatialReference", None)
+
+    if not os.path.isdir(COPYXY_VERTICES_TEMP_DIR):
+        os.makedirs(COPYXY_VERTICES_TEMP_DIR)
+
+    fc_basename = _vertex_temp_basename(layer, oid)
+    fc_path = _vertex_temp_path(layer, oid)
+
+    try:
+        if arcpy.Exists(fc_path):
+            arcpy.Delete_management(fc_path)
+    except:
+        pass
+
+    old_add_outputs = None
+    try:
+        old_add_outputs = arcpy.env.addOutputsToMap
+    except:
+        pass
+
+    try:
+        try:
+            arcpy.env.addOutputsToMap = False
+        except:
+            pass
+
+        arcpy.CreateFeatureclass_management(
+            COPYXY_VERTICES_TEMP_DIR,
+            fc_basename + ".shp",
+            "POINT",
+            "",
+            "DISABLED",
+            "DISABLED",
+            spatial_ref
+        )
+
+        arcpy.AddField_management(fc_path, "POINT_NO", "LONG")
+        arcpy.AddField_management(
+            fc_path, "POINT_NAME", "TEXT", "", "", 40
+        )
+
+        # ArcGIS commonly creates an extra user field named "Id" in a new
+        # shapefile. It is not used by Copy XY, so remove it to keep the
+        # Attribute Table focused on POINT_NO and POINT_NAME.
+        try:
+            removable = [
+                field.name
+                for field in arcpy.ListFields(fc_path)
+                if field.name.lower() == "id"
+                and not getattr(field, "required", False)
+            ]
+
+            if removable:
+                arcpy.DeleteField_management(fc_path, removable)
+        except:
+            # This cleanup is cosmetic only. Never fail vertex creation
+            # because an ArcMap build refuses to remove Id.
+            pass
+
+        cursor = arcpy.da.InsertCursor(
+            fc_path,
+            [
+                "SHAPE@XY",
+                "POINT_NO",
+                "POINT_NAME"
+            ]
+        )
+
+        try:
+            for point_no, item in enumerate(zip(vertices, names), 1):
+                xy, point_name = item
+                cursor.insertRow([
+                    xy,
+                    point_no,
+                    point_name
+                ])
+        finally:
+            del cursor
+
+        if not os.path.exists(COPYXY_VERTICES_TEMPLATE):
+            raise RuntimeError(
+                u"Λείπει το ενσωματωμένο πρότυπο εμφάνισης "
+                u"Copy XY Vertices.lyr."
+            )
+
+        temp_layer = arcpy.mapping.Layer(COPYXY_VERTICES_TEMPLATE)
+
+        temp_layer.replaceDataSource(
+            COPYXY_VERTICES_TEMP_DIR,
+            "SHAPEFILE_WORKSPACE",
+            fc_basename,
+            True
+        )
+
+        temp_layer.name = _vertex_display_name(
+            layer,
+            oid,
+            keep_previous
+        )
+
+        if temp_layer.isBroken:
+            raise RuntimeError(
+                u"Δεν ήταν δυνατή η σύνδεση του προσωρινού layer "
+                u"με τα σημεία."
+            )
+
+        arcpy.mapping.AddLayer(df, temp_layer, "TOP")
+
+    finally:
+        if old_add_outputs is not None:
+            try:
+                arcpy.env.addOutputsToMap = old_add_outputs
+            except:
+                pass
+
+    added_layer = None
+    normalized_fc = unicode(fc_path).lower().replace("/", "\\")
+
+    for lyr in arcpy.mapping.ListLayers(mxd, "", df):
+        try:
+            ds = unicode(lyr.dataSource).lower().replace("/", "\\")
+        except:
+            continue
+
+        if ds == normalized_fc:
+            added_layer = lyr
+            break
+
+    if added_layer is None:
+        raise RuntimeError(
+            u"Τα σημεία δημιουργήθηκαν αλλά δεν ήταν δυνατή η προσθήκη "
+            u"του προσωρινού layer στον χάρτη."
+        )
+
+    try:
+        if added_layer.supports("LABELCLASSES"):
+            label_classes = added_layer.labelClasses
+            if label_classes:
+                label_classes[0].expression = "[POINT_NAME]"
+                label_classes[0].showClassLabels = True
+    except:
+        pass
+
+    try:
+        if added_layer.supports("SHOWLABELS"):
+            added_layer.showLabels = True
+    except:
+        pass
+
+    try:
+        added_layer.visible = True
+    except:
+        pass
+
+    arcpy.RefreshTOC()
+    arcpy.RefreshActiveView()
+
+    if keep_previous:
+        message_text = u"Οι κορυφές προστέθηκαν."
+    else:
+        message_text = u"Οι κορυφές δημιουργήθηκαν."
+
+    _message(
+        message_text,
+        u"Copy XY"
+    )
+
+
+
+
+def _show_numbered_vertices():
+    _create_vertex_layer(False)
+
+
+def _add_numbered_vertices():
+    _create_vertex_layer(True)
+
+
+class CopyAllButton(object):
+    def __init__(self):
+        self.enabled = True
+        self.checked = False
+
+    def onClick(self):
+        try:
+            layer, oid, geometry, desc = _find_single_selected_polygon()
+            vertices = _extract_vertices(geometry)
+            names = _vertex_names_for_polygon(
+                layer,
+                oid,
+                vertices
+            )
+
+            _set_clipboard_unicode(
+                _build_all_text(
+                    vertices,
+                    names,
+                    _include_distances
+                )
+            )
+
+            _message(
+                u"Η αντιγραφή ολοκληρώθηκε.",
+                u"Copy XY"
+            )
+
+
+        except Exception as ex:
+            _message(unicode(ex), u"Copy XY")
+
+
+
+
+class InfoButton(object):
+    def __init__(self):
+        self.enabled = True
+        self.checked = False
+
+    def onClick(self):
+        try:
+            layer, oid, geometry, desc = _find_single_selected_polygon()
+
+            # Info does NOT enumerate the polygon's vertices in v0.6.4.
+            # pointCount, area and length are read directly from the geometry.
+            # This keeps Info lighter, especially for polygons with many points.
+            try:
+                vertex_count = geometry.pointCount
+            except:
+                vertex_count = 0
+
+            # This tool is intended for the projected metric GIS layers used here
+            # (e.g. EGSA87 / Greek Grid). Show clean metric units in the Info box.
+            length_unit = u"m"
+            area_unit = u"m²"
+
+            message = (
+                u"Layer: {0}\n"
+                u"OID: {1}\n"
+                u"Κορυφές: {2}\n\n"
+                u"Εμβαδόν: {3} {4}\n"
+                u"Περίμετρος: {5} {6}"
+            ).format(
+                layer.name,
+                oid,
+                vertex_count,
+                _fmt_greek_number(abs(geometry.area), 2),
+                area_unit,
+                _fmt_greek_number(geometry.length, 2),
+                length_unit
+            )
+
+            _message(
+                message,
+                u"Copy XY - Πληροφορίες"
+            )
+
+        except Exception as ex:
+            _message(unicode(ex), u"Copy XY")
+
+
+
+class CopyTableButton(object):
+    def __init__(self):
+        self.enabled = True
+        self.checked = False
+
+    def onClick(self):
+        try:
+            _copy_table(_include_distances)
+        except Exception as ex:
+            _message(unicode(ex), u"Copy XY")
+
+
+class DistancesComboBox(object):
+    def __init__(self):
+        global _include_distances
+
+        self.items = [
+            u"Χωρίς απόσταση",
+            u"Με απόσταση"
+        ]
+
+        # ArcMap 10.1 may render a non-editable Python Add-In ComboBox blank.
+        # Keep it technically editable so the current state is always visible,
+        # while accepting only the two supported values.
+        self.editable = True
+        self.enabled = True
+        self.dropdownWidth = "WWWWWWWWWWWW"
+        self.width = "WWWWWWWWWW"
+
+        self.value = (
+            u"Με απόσταση"
+            if _include_distances
+            else u"Χωρίς απόσταση"
+        )
+
+    def _sync_value(self):
+        self.value = (
+            u"Με απόσταση"
+            if _include_distances
+            else u"Χωρίς απόσταση"
+        )
+
+    def onSelChange(self, selection):
+        global _include_distances
+
+        _include_distances = (
+            unicode(selection) == u"Με απόσταση"
+        )
+        self._sync_value()
+
+    def onEditChange(self, text):
+        # No action while typing.
+        pass
+
+    def onFocus(self, focused):
+        if focused:
+            self._sync_value()
+
+    def onEnter(self):
+        global _include_distances
+
+        typed = unicode(self.value).strip()
+
+        if typed == u"Με απόσταση":
+            _include_distances = True
+        elif typed == u"Χωρίς απόσταση":
+            _include_distances = False
+        else:
+            self._sync_value()
+
+    def refresh(self):
+        pass
+
+
+
+class ShowVerticesButton(object):
+    def __init__(self):
+        self.enabled = True
+        self.checked = False
+
+    def onClick(self):
+        try:
+            _show_numbered_vertices()
+        except Exception as ex:
+            _message(unicode(ex), u"Copy XY")
+
+
+class AddVerticesButton(object):
+    def __init__(self):
+        self.enabled = True
+        self.checked = False
+
+    def onClick(self):
+        try:
+            _add_numbered_vertices()
+        except Exception as ex:
+            _message(unicode(ex), u"Copy XY")

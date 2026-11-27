@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ESRI.Configuration xmlns="http://schemas.esri.com/Desktop/AddIns"
+ xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Name>Copy XY</Name>
+  <AddInID>{9C62D81D-31B4-4F2E-9C08-7E5A4D89C101}</AddInID>
+  <Description>Εργαλείο ArcMap για αντιγραφή συντεταγμένων πολυγώνων, πίνακες, αποστάσεις και ονομασίες κορυφών.</Description>
+  <Version>1.9.0</Version>
+  <Image />
+  <Author>Apoplous</Author>
+  <Company />
+  <Date>10/15/2026</Date>
+  <Targets>
+    <Target name="Desktop" version="10.1" />
+  </Targets>
+
+  <AddIn language="PYTHON" library="copyxy_native_lite.py" namespace="copyxy_native_lite">
+    <ArcMap>
+      <Commands>
+
+        <Button
+          caption="Αντιγραφή XY"
+          category="Copy XY"
+          class="CopyAllButton"
+          id="copyxy_native_lite.copy_all"
+          image=""
+          message="Αντιγραφή των κορυφών του επιλεγμένου πολυγώνου"
+          tip="Αντιγραφή συντεταγμένων">
+          <Help heading="Αντιγραφή XY">
+            Αντιγράφει τις κορυφές ενός επιλεγμένου πολυγώνου στο Clipboard.
+          </Help>
+        </Button>
+<Button
+          caption="Πληροφορίες"
+          category="Copy XY"
+          class="InfoButton"
+          id="copyxy_native_lite.info"
+          image="Images\info.png"
+          message="Πληροφορίες για το επιλεγμένο πολύγωνο"
+          tip="Πληροφορίες πολυγώνου">
+          <Help heading="Πληροφορίες">
+            Εμφανίζει layer, OID, αριθμό κορυφών, εμβαδόν και περίμετρο.
+          </Help>
+        </Button>
+
+
+        <Button
+          caption="Πίνακας"
+          category="Copy XY"
+          class="CopyTableButton"
+          id="copyxy_native_lite.copy_table"
+          image=""
+          message="Αντιγραφή πίνακα XY με περιγράμματα ως vector graphic"
+          tip="Αντιγραφή πίνακα XY">
+          <Help heading="Πίνακας">
+            Αντιγράφει πίνακα με περιγράμματα στο Clipboard ως vector EMF, έτοιμο για επικόλληση στο Layout View.
+          </Help>
+        </Button>
+        <ComboBox
+          caption=""
+          category="Copy XY"
+          class="DistancesComboBox"
+          id="copyxy_native_lite.distances"
+          itemSizeString="WWWWWWWWWWWW"
+          message="Επιλογή αν θα περιλαμβάνονται αποστάσεις στην Αντιγραφή XY και στον Πίνακα"
+          hintText="Χωρίς απόσταση"
+          tip="Χωρίς απόσταση / Με απόσταση"
+          rows="2"
+          sizeString="WWWWWWWWWW">
+          <Help heading="Αποστάσεις">
+            Επιλέξτε Χωρίς απόσταση ή Με απόσταση. Η επιλογή ισχύει τόσο για την Αντιγραφή XY όσο και για τον Πίνακα.
+          </Help>
+        </ComboBox>
+
+
+<Button
+          caption="Κορυφές"
+          category="Copy XY"
+          class="ShowVerticesButton"
+          id="copyxy_native_lite.show_vertices"
+          image=""
+          message="Δημιουργία κορυφών με διατήρηση των layers των άλλων πολυγώνων"
+          tip="Εμφάνιση κορυφών">
+          <Help heading="Κορυφές">
+            Δημιουργεί point layer κορυφών χωρίς να αφαιρεί τα layers των άλλων πολυγώνων. Στο ίδιο πολύγωνο ανανεώνει μόνο το αντίστοιχο layer. Αλλάξτε το POINT_NAME στον Attribute Table για τις ονομασίες.
+          </Help>
+        </Button>
+        <Button
+          caption="Βοήθεια"
+          category="Copy XY"
+          class="HelpButton"
+          id="copyxy_native_lite.help"
+          image=""
+          message="Σύντομες οδηγίες χρήσης του Copy XY"
+          tip="Οδηγίες χρήσης">
+          <Help heading="Βοήθεια">
+            Εμφανίζει οδηγίες χρήσης και την έκδοση του Copy XY.
+          </Help>
+        </Button>
+        <Button
+          caption="Μήκη πλευρών"
+          category="Copy XY"
+          class="SideLengthsButton"
+          id="copyxy_native_lite.side_lengths"
+          image=""
+          message="Εμφάνιση ή απόκρυψη μηκών πλευρών χωρίς ορατά σημεία"
+          tip="Μήκη πλευρών (εμφάνιση / απόκρυψη)">
+          <Help heading="Μήκη πλευρών">
+            Εμφανίζει μόνο τις τιμές των μηκών στο μέσο των πλευρών του επιλεγμένου πολυγώνου. Πατήστε ξανά για απόκρυψη.
+          </Help>
+        </Button>
+</Commands>
+
+      <Extensions />
+
+      <Toolbars>
+        <Toolbar caption="Copy XY" category="Copy XY" id="copyxy_native_lite.toolbar" showInitially="true">
+          <Items>
+            <Button refID="copyxy_native_lite.show_vertices" />
+            <Button refID="copyxy_native_lite.copy_all" />
+            <Button refID="copyxy_native_lite.copy_table" />
+            <ComboBox refID="copyxy_native_lite.distances" />
+            <Button refID="copyxy_native_lite.side_lengths" />
+            <Button refID="copyxy_native_lite.help" />
+            <Button refID="copyxy_native_lite.info" />
+          </Items>
+        </Toolbar>
+      </Toolbars>
+
+      <Menus />
+    </ArcMap>
+  </AddIn>
+</ESRI.Configuration>

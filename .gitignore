@@ -1,0 +1,5 @@
+dist/
+*.esriaddin
+__pycache__/
+*.pyc
+*.pyo
