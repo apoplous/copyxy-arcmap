@@ -2,7 +2,7 @@
 """
 Copy XY - Native Lite
 ArcGIS Desktop 10.1 / Python 2.7
-Version 1.9.0
+Version 1.10.0
 
 Design goal:
 Keep the tool minimal and responsive.
@@ -1518,6 +1518,54 @@ class SideLengthsButton(object):
             _message(unicode(ex), u"Copy XY")
 
 
+# ---------------------------------------------------------------------------
+# Pick point: click anywhere on the map and copy its X/Y to the clipboard.
+# Read-only. The coordinates are those of the ACTIVE data frame.
+# ---------------------------------------------------------------------------
+
+def _pick_point_text(x, y, spatial_ref):
+    """Return 'X<TAB>Y' text for a clicked map point.
+
+    Projected systems use the same Greek format as the rest of the add-in
+    (2 decimals, decimal comma). Geographic systems (degrees) use a decimal
+    point and 6 decimals so the values stay usable in other applications.
+    """
+    if spatial_ref is None:
+        raise ValueError(u"Δεν βρέθηκε σύστημα αναφοράς στο data frame.")
+
+    ref_type = unicode(getattr(spatial_ref, "type", u"Unknown")).lower()
+    if ref_type == "projected":
+        return u"{0}\t{1}".format(_fmt_coord(x), _fmt_coord(y))
+    if ref_type == "geographic":
+        return u"{0}\t{1}".format(("%.6f" % x), ("%.6f" % y))
+    raise ValueError(
+        u"Το data frame δεν έχει ορισμένο σύστημα συντεταγμένων.\n\n"
+        u"Ορίστε σύστημα αναφοράς στο data frame (View > Data Frame Properties)."
+    )
+
+
+class PickPointTool(object):
+    """Map tool: left click copies the X/Y of the clicked point."""
+
+    def __init__(self):
+        self.enabled = True
+        self.checked = False
+        self.cursor = 3  # crosshair
+
+    def onMouseDownMap(self, x, y, button, shift):
+        if button != 1:
+            return
+        try:
+            mxd = arcpy.mapping.MapDocument("CURRENT")
+            df = mxd.activeDataFrame
+            _set_clipboard_unicode(
+                _pick_point_text(x, y, df.spatialReference)
+            )
+        except Exception as ex:
+            _message(unicode(ex), u"Copy XY")
+
+
+
 class CopyAllButton(object):
     def __init__(self):
         self.enabled = True
@@ -1577,9 +1625,12 @@ class HelpButton(object):
             u"Μήκη πλευρών: Εμφανίζει μόνο τις τιμές των μηκών πάνω στο πολύγωνο.\n"
             u"Πατήστε ξανά στο ίδιο πολύγωνο για απόκρυψη.\n"
             u"Η επιλογή είναι ανεξάρτητη από τις αποστάσεις στις αντιγραφές.\n\n"
+            u"Σημείο XY: Ενεργοποιεί εργαλείο. Κάντε αριστερό κλικ οπουδήποτε στον\n"
+            u"χάρτη και οι συντεταγμένες X και Y του σημείου αντιγράφονται στο\n"
+            u"Clipboard (σύστημα του ενεργού data frame). Δεν εμφανίζεται μήνυμα.\n\n"
             u"Πληροφορίες: Εμφανίζει layer, OID, πλήθος κορυφών, εμβαδόν σε m²\n"
             u"και περίμετρο σε m για το επιλεγμένο πολύγωνο.\n\n"
-            u"Copy XY 1.9.0\n"
+            u"Copy XY 1.10.0\n"
             u"D.T. — 2026",
             u"Copy XY - Βοήθεια"
         )

@@ -135,7 +135,7 @@ class Validate(unittest.TestCase):
         self.assertFalse(removed)
         changed = [name for name in before if name in after and before[name] != after[name]]
         self.assertEqual(set(changed), {'HelpButton'})
-        self.assertEqual(set(after) - set(before), {'_ensure_metric_projected', '_side_midpoint_labels', '_length_temp_basename', '_is_our_length_layer', '_matching_length_layer', '_configure_length_labels', '_toggle_side_lengths', 'SideLengthsButton'})
+        self.assertEqual(set(after) - set(before), {'_ensure_metric_projected', '_side_midpoint_labels', '_length_temp_basename', '_is_our_length_layer', '_matching_length_layer', '_configure_length_labels', '_toggle_side_lengths', 'SideLengthsButton', '_pick_point_text', 'PickPointTool'})
         driver.Driver(pygram.python_grammar, convert=pytree.convert).parse_string(source)
         prohibited = (ast.JoinedStr, ast.AnnAssign, ast.AsyncFunctionDef, ast.NamedExpr)
         self.assertFalse(any(isinstance(n, prohibited) for n in ast.walk(new)))

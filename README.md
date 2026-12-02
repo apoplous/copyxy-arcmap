@@ -2,13 +2,14 @@
 
 Python add-in για ArcGIS Desktop 10.1 (Python 2.7) με ελληνικό περιβάλλον. Δουλεύει σε ένα επιλεγμένο πολύγωνο, σε προβολικό σύστημα με μέτρα (π.χ. ΕΓΣΑ87).
 
-Τρέχουσα έκδοση: **1.9.0** (δες `CHANGELOG.md`).
+Τρέχουσα έκδοση: **1.10.0** (δες `CHANGELOG.md`).
 
 ## Λειτουργίες
 - **Κορυφές**: point layer με τις κορυφές και ετικέτες POINT_NAME.
 - **Αντιγραφή XY**: συντεταγμένες στο Clipboard, με ή χωρίς αποστάσεις.
 - **Πίνακας**: πίνακας XY ως vector EMF για επικόλληση στο Layout View.
 - **Μήκη πλευρών**: εμφάνιση / απόκρυψη των μηκών στο μέσο κάθε πλευράς.
+- **Σημείο XY**: εργαλείο· κλικ οπουδήποτε στον χάρτη αντιγράφει τις συντεταγμένες του σημείου.
 - **Πληροφορίες**, **Βοήθεια**.
 
 Τα πραγματικά polygons διαβάζονται μόνο. Το add-in δεν γράφει ποτέ στα source δεδομένα.
@@ -35,6 +36,6 @@ python makeaddin.py
 Τα tests είναι mocked και δεν εκτελούν ArcMap ή Windows GDI. Θέλουν Python ≤ 3.11 (χρησιμοποιούν `lib2to3`) και Pillow.
 ```
 cd tests
-python -m unittest verify_editing verify_copyxy verify_lengths
+python -m unittest verify_editing verify_copyxy verify_lengths verify_pick
 ```
-Τελευταίο αποτέλεσμα: 21 tests OK. Δεν αντικαθιστούν το manual test στο ArcMap 10.1.
+Τελευταίο αποτέλεσμα: 29 tests OK. Δεν αντικαθιστούν το manual test στο ArcMap 10.1.
