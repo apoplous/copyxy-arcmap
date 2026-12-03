@@ -61,7 +61,7 @@ class TestPickPoint(unittest.TestCase):
         text = (ROOT / 'config.xml').read_text(encoding='utf-8')
         self.assertIn('class="PickPointTool"', text)
         self.assertIn('<Tool refID="copyxy_native_lite.pick_point" />', text)
-        self.assertIn('<Version>1.10.0</Version>', text)
+        self.assertIn('<Version>1.11.0</Version>', text)
 
     def test_tool_does_not_write_to_data(self):
         source = (ROOT / 'Install/copyxy_native_lite.py').read_text(encoding='utf-8')

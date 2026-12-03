@@ -30,12 +30,14 @@ class TestLengths(unittest.TestCase):
             self.assertNotIn('m', text)
         self.assertEqual(sum(float(v[2].replace(',', '.')) for v in module._side_midpoint_labels(vertices)), 12.0)
 
-    def test_show_hide_refresh_and_isolated_workspace(self):
+    def test_show_then_refresh_replaces_overlay_and_isolated_workspace(self):
         vertex = self.old_layer()
         fake = fixture.FakeArcPy([vertex], edit_workspace=self.temp.name)
         module.arcpy = fake
         original_add = fake.mapping.AddLayer
         checks = []
+        messages = []
+        module._message = lambda text, title=u'Copy XY': messages.append(text)
 
         def add_checked(df, layer, position):
             # This is set on the overlay BEFORE it is added to the map.
@@ -47,7 +49,7 @@ class TestLengths(unittest.TestCase):
             original_add(df, layer, position)
 
         fake.mapping.AddLayer = add_checked
-        module._toggle_side_lengths()
+        module._refresh_side_lengths()
         overlay = fake.layers[0]
         self.assertIn(vertex, fake.layers)
         self.assertNotEqual(Path(overlay.dataSource).parent, Path(self.temp.name))
@@ -56,57 +58,92 @@ class TestLengths(unittest.TestCase):
         self.assertFalse(module._is_copyxy_vertices_layer(overlay))
         self.assertFalse(hasattr(vertex, 'transparency'))
         self.assertTrue(fake.env.addOutputsToMap)
-        module._toggle_side_lengths()
-        self.assertFalse(overlay.visible)
-        self.assertIn(overlay, fake.layers)
-        module._toggle_side_lengths()
+        self.assertEqual(messages, [u'Τα μήκη πλευρών εμφανίστηκαν.'])
+        # Second press: no hide step. The overlay is rebuilt and replaced.
+        module._refresh_side_lengths()
         self.assertEqual(len(checks), 2)
+        self.assertNotEqual(checks[0], checks[1])
         self.assertNotIn(overlay, fake.layers)
         self.assertEqual(len(fake.layers), 2)
         self.assertTrue(fake.layers[0].visible)
-        self.assertNotEqual(checks[0], checks[1])
+        self.assertEqual(messages[-1], u'Τα μήκη πλευρών ενημερώθηκαν.')
+        # Third press keeps exactly one overlay too.
+        module._refresh_side_lengths()
+        self.assertEqual(len(fake.layers), 2)
+
+    def test_refresh_uses_current_geometry(self):
+        fake = fixture.FakeArcPy([])
+        module.arcpy = fake
+        module._message = lambda *args, **kwargs: None
+        geometries = [[(0, 0), (3, 0), (3, 4)], [(0, 0), (6, 0), (6, 8), (0, 8)]]
+        module._extract_vertices = lambda geometry: geometries[0]
+        module._refresh_side_lengths()
+        self.assertEqual([row[2] for row in fake.layers[0].rows], ['3,00', '4,00', '5,00'])
+        module._extract_vertices = lambda geometry: geometries[1]
+        module._refresh_side_lengths()
+        self.assertEqual(len(fake.layers), 1)
+        self.assertEqual([row[2] for row in fake.layers[0].rows], ['6,00', '8,00', '6,00', '8,00'])
+
+    def test_refresh_keeps_user_unchecked_overlay_from_blocking(self):
+        fake = fixture.FakeArcPy([])
+        module.arcpy = fake
+        module._message = lambda *args, **kwargs: None
+        module._refresh_side_lengths()
+        overlay = fake.layers[0]
+        overlay.visible = False  # user unchecked it in the TOC
+        module._refresh_side_lengths()
+        self.assertNotIn(overlay, fake.layers)
+        self.assertEqual(len(fake.layers), 1)
+        self.assertTrue(fake.layers[0].visible)
 
     def test_multiple_polygons_independent_of_copy_distance_option(self):
         fake = fixture.FakeArcPy([])
         module.arcpy = fake
+        module._message = lambda *args, **kwargs: None
         module._include_distances = False
-        module._toggle_side_lengths()
+        module._refresh_side_lengths()
         first = fake.layers[0]
         self.source = self.other
         module._include_distances = True
-        module._toggle_side_lengths()
+        module._refresh_side_lengths()
         second = fake.layers[0]
         self.assertIsNot(first, second)
         self.assertTrue(first.visible)
         self.assertTrue(second.visible)
-        module._toggle_side_lengths()
-        self.assertFalse(second.visible)
+        # Refreshing the second polygon does not touch the first one's overlay.
+        module._refresh_side_lengths()
+        self.assertIn(first, fake.layers)
         self.assertTrue(first.visible)
+        self.assertEqual(len(fake.layers), 2)
         self.assertTrue(module._include_distances)
 
-    def test_locked_overlay_hides_without_delete_and_cannot_duplicate(self):
+    def test_locked_overlay_is_kept_and_cannot_duplicate(self):
         fake = fixture.FakeArcPy([])
         module.arcpy = fake
-        module._toggle_side_lengths()
+        messages = []
+        module._message = lambda text, title=u'Copy XY': messages.append(text)
+        module._refresh_side_lengths()
         overlay = fake.layers[0]
         fake.edit_workspace = str(Path(overlay.dataSource).parent)
         before = list(fake.calls)
-        module._toggle_side_lengths()
-        self.assertFalse(overlay.visible)
-        module._toggle_side_lengths()
+        module._refresh_side_lengths()
         self.assertEqual(fake.layers, [overlay])
-        self.assertFalse(overlay.visible)
+        self.assertTrue(overlay.visible)
+        self.assertEqual(len(messages), 2)
+        self.assertIn(u'χρησιμοποιείται ήδη', messages[-1])
         self.assertFalse(any(kind in ('Create', 'Delete', 'RemoveLayer') for kind, _ in fake.calls[len(before):]))
 
-    def test_legacy_flat_overlay_recognized(self):
+    def test_legacy_flat_overlay_recognized_and_replaced(self):
         path = str(Path(self.temp.name) / (module._length_temp_basename(self.source, self.oid) + '.shp'))
         old = fixture.FakeLayer(path)
         old.visible = True
         fake = fixture.FakeArcPy([old])
         module.arcpy = fake
+        module._message = lambda *args, **kwargs: None
         self.assertIs(module._matching_length_layer(None, None, self.source, self.oid), old)
-        module._toggle_side_lengths()
-        self.assertFalse(old.visible)
+        module._refresh_side_lengths()
+        self.assertNotIn(old, fake.layers)
+        self.assertEqual(len(fake.layers), 1)
 
     def test_reject_non_metric_before_creating_output(self):
         for sr in (SimpleNamespace(type='Geographic', metersPerUnit=1.0),
@@ -118,7 +155,7 @@ class TestLengths(unittest.TestCase):
             fake = fixture.FakeArcPy([])
             module.arcpy = fake
             with self.assertRaises(ValueError):
-                module._toggle_side_lengths()
+                module._refresh_side_lengths()
             self.assertFalse(fake.calls)
 
     def test_failures_preserve_old_layers_and_environment(self):
@@ -127,7 +164,7 @@ class TestLengths(unittest.TestCase):
             fake = fixture.FakeArcPy([vertex], failure=failure)
             module.arcpy = fake
             with self.assertRaises(RuntimeError):
-                module._toggle_side_lengths()
+                module._refresh_side_lengths()
             self.assertEqual(fake.layers, [vertex])
             self.assertTrue(fake.env.addOutputsToMap)
             for kind, path in fake.calls:
@@ -143,7 +180,7 @@ class TestLengths(unittest.TestCase):
             supports=lambda key: key != 'TRANSPARENCY'
         )
         with self.assertRaises(RuntimeError):
-            module._toggle_side_lengths()
+            module._refresh_side_lengths()
         self.assertFalse(any(kind == 'AddLayer' for kind, _ in fake.calls))
         self.assertFalse(fake.layers)
 

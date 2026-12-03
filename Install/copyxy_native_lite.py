@@ -2,7 +2,7 @@
 """
 Copy XY - Native Lite
 ArcGIS Desktop 10.1 / Python 2.7
-Version 1.10.0
+Version 1.11.0
 
 Design goal:
 Keep the tool minimal and responsive.
@@ -1390,22 +1390,21 @@ def _configure_length_labels(layer):
     layer.visible = True
 
 
-def _toggle_side_lengths():
-    """Toggle only this polygon's lengths; source polygons remain read-only."""
+def _refresh_side_lengths():
+    """Show/refresh this polygon's side lengths from its CURRENT geometry.
+
+    Every press rebuilds the overlay (there is no hide step: the user can
+    simply uncheck the layer in the TOC). Source polygons remain read-only.
+    """
     source_layer, oid, geometry, desc = _find_single_selected_polygon()
     mxd = arcpy.mapping.MapDocument("CURRENT")
     df = mxd.activeDataFrame
     old_layer = _matching_length_layer(mxd, df, source_layer, oid)
 
     if old_layer is not None:
-        # Keep the overlay cached rather than deleting data that might be
-        # locked. Next show rebuilds unlocked data from current geometry.
-        if old_layer.visible:
-            old_layer.visible = False
-            arcpy.RefreshTOC()
-            arcpy.RefreshActiveView()
-            _message(u"Τα μήκη πλευρών αποκρύφτηκαν.", u"Copy XY")
-            return
+        # The new overlay is built in a fresh folder; the old one is removed
+        # only afterwards. Refuse early if its data is locked, so we never
+        # leave two overlays for the same polygon.
         try:
             can_refresh = arcpy.TestSchemaLock(old_layer.dataSource)
         except:
@@ -1471,7 +1470,9 @@ def _toggle_side_lengths():
             raise RuntimeError(u"Το layer μηκών δεν προστέθηκε στον χάρτη.")
         _configure_length_labels(added_layer)
         if old_layer is not None:
-            _remove_vertex_layer_and_data(df, old_layer)
+            if not _remove_vertex_layer_and_data(df, old_layer):
+                # Never leave two visible overlays for the same polygon.
+                old_layer.visible = False
 
     except:
         # Remove only our new disposable layer/files, never the source or
@@ -1503,7 +1504,10 @@ def _toggle_side_lengths():
 
     arcpy.RefreshTOC()
     arcpy.RefreshActiveView()
-    _message(u"Τα μήκη πλευρών εμφανίστηκαν.", u"Copy XY")
+    if old_layer is not None:
+        _message(u"Τα μήκη πλευρών ενημερώθηκαν.", u"Copy XY")
+    else:
+        _message(u"Τα μήκη πλευρών εμφανίστηκαν.", u"Copy XY")
 
 
 class SideLengthsButton(object):
@@ -1513,7 +1517,7 @@ class SideLengthsButton(object):
 
     def onClick(self):
         try:
-            _toggle_side_lengths()
+            _refresh_side_lengths()
         except Exception as ex:
             _message(unicode(ex), u"Copy XY")
 
@@ -1623,14 +1627,15 @@ class HelpButton(object):
             u"Χωρίς απόσταση / Με απόσταση: Επιλέγει αν οι δύο αντιγραφές θα περιλαμβάνουν και τις πλευρές\n"
             u"με τα μήκη τους. Η τελευταία πλευρά κλείνει στην πρώτη κορυφή.\n\n"
             u"Μήκη πλευρών: Εμφανίζει μόνο τις τιμές των μηκών πάνω στο πολύγωνο.\n"
-            u"Πατήστε ξανά στο ίδιο πολύγωνο για απόκρυψη.\n"
+            u"Πατήστε ξανά για ενημέρωση των μηκών μετά από αλλαγές στο πολύγωνο.\n"
+            u"Για απόκρυψη, ξετσεκάρετε το layer στο Table of Contents.\n"
             u"Η επιλογή είναι ανεξάρτητη από τις αποστάσεις στις αντιγραφές.\n\n"
             u"Σημείο XY: Ενεργοποιεί εργαλείο. Κάντε αριστερό κλικ οπουδήποτε στον\n"
             u"χάρτη και οι συντεταγμένες X και Y του σημείου αντιγράφονται στο\n"
             u"Clipboard (σύστημα του ενεργού data frame). Δεν εμφανίζεται μήνυμα.\n\n"
             u"Πληροφορίες: Εμφανίζει layer, OID, πλήθος κορυφών, εμβαδόν σε m²\n"
             u"και περίμετρο σε m για το επιλεγμένο πολύγωνο.\n\n"
-            u"Copy XY 1.10.0\n"
+            u"Copy XY 1.11.0\n"
             u"D.T. — 2026",
             u"Copy XY - Βοήθεια"
         )
