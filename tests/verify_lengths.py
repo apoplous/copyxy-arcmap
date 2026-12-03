@@ -58,7 +58,7 @@ class TestLengths(unittest.TestCase):
         self.assertFalse(module._is_copyxy_vertices_layer(overlay))
         self.assertFalse(hasattr(vertex, 'transparency'))
         self.assertTrue(fake.env.addOutputsToMap)
-        self.assertEqual(messages, [u'Τα μήκη πλευρών εμφανίστηκαν.'])
+        self.assertEqual(messages, [])  # silent on success
         # Second press: no hide step. The overlay is rebuilt and replaced.
         module._refresh_side_lengths()
         self.assertEqual(len(checks), 2)
@@ -66,7 +66,7 @@ class TestLengths(unittest.TestCase):
         self.assertNotIn(overlay, fake.layers)
         self.assertEqual(len(fake.layers), 2)
         self.assertTrue(fake.layers[0].visible)
-        self.assertEqual(messages[-1], u'Τα μήκη πλευρών ενημερώθηκαν.')
+        self.assertEqual(messages, [])  # silent on refresh too
         # Third press keeps exactly one overlay too.
         module._refresh_side_lengths()
         self.assertEqual(len(fake.layers), 2)
@@ -129,7 +129,7 @@ class TestLengths(unittest.TestCase):
         module._refresh_side_lengths()
         self.assertEqual(fake.layers, [overlay])
         self.assertTrue(overlay.visible)
-        self.assertEqual(len(messages), 2)
+        self.assertEqual(len(messages), 1)  # only the lock message
         self.assertIn(u'χρησιμοποιείται ήδη', messages[-1])
         self.assertFalse(any(kind in ('Create', 'Delete', 'RemoveLayer') for kind, _ in fake.calls[len(before):]))
 
@@ -188,7 +188,7 @@ class TestLengths(unittest.TestCase):
         definitions = lambda s: {n.name: ast.dump(n) for n in ast.parse(s).body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
         before = definitions((ROOT / 'tests/baselines/baseline_stable_v1.8.0.py').read_text())
         after = definitions((ROOT / 'Install/copyxy_native_lite.py').read_text())
-        self.assertEqual([name for name in before if before[name] != after[name]], ['HelpButton'])
+        self.assertEqual([name for name in before if before[name] != after[name]], ['_create_vertex_layer', 'HelpButton'])
         self.assertFalse(set(before) - set(after))
 
 

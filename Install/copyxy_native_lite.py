@@ -2,7 +2,7 @@
 """
 Copy XY - Native Lite
 ArcGIS Desktop 10.1 / Python 2.7
-Version 1.11.0
+Version 1.11.1
 
 Design goal:
 Keep the tool minimal and responsive.
@@ -1269,11 +1269,7 @@ def _create_vertex_layer():
 
     arcpy.RefreshTOC()
     arcpy.RefreshActiveView()
-
-    _message(
-        u"Οι κορυφές δημιουργήθηκαν.",
-        u"Copy XY"
-    )
+    # No success message: the new vertices are visible on the map.
 
 
 
@@ -1504,10 +1500,7 @@ def _refresh_side_lengths():
 
     arcpy.RefreshTOC()
     arcpy.RefreshActiveView()
-    if old_layer is not None:
-        _message(u"Τα μήκη πλευρών ενημερώθηκαν.", u"Copy XY")
-    else:
-        _message(u"Τα μήκη πλευρών εμφανίστηκαν.", u"Copy XY")
+    # No success message: the lengths are visible on the map.
 
 
 class SideLengthsButton(object):
@@ -1635,7 +1628,7 @@ class HelpButton(object):
             u"Clipboard (σύστημα του ενεργού data frame). Δεν εμφανίζεται μήνυμα.\n\n"
             u"Πληροφορίες: Εμφανίζει layer, OID, πλήθος κορυφών, εμβαδόν σε m²\n"
             u"και περίμετρο σε m για το επιλεγμένο πολύγωνο.\n\n"
-            u"Copy XY 1.11.0\n"
+            u"Copy XY 1.11.1\n"
             u"D.T. — 2026",
             u"Copy XY - Βοήθεια"
         )
