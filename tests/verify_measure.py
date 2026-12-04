@@ -63,18 +63,14 @@ class TestMeasure(unittest.TestCase):
         stored = [(0, 1, (0, 0), (1, 0), 9), (0, 2, (0, 0), (40, 0), 5), (2, 0, (40, 0), (0, 0), 5)]
         self.assertEqual(module._resolve_measure_pairs(stored, self.vertices), [(0, 2)])
 
-    def test_toggle_and_label_text(self):
-        self.assertEqual(module._toggle_measure_pair([], 2, 0), [(0, 2)])
-        self.assertEqual(module._toggle_measure_pair([(0, 2)], 0, 2), [])
+    def test_add_remove_and_label_text(self):
+        self.assertEqual(module._add_measure_pair([], 2, 0), [(0, 2)])
+        self.assertEqual(module._add_measure_pair([(0, 2)], 0, 2), [(0, 2)])  # kept
+        self.assertEqual(module._remove_measure_pair([(0, 2), (1, 3)], 2, 0), [(1, 3)])
         rows = module._measure_label_rows(self.vertices, [(0, 2), (2, 4)])
         self.assertEqual([r[2] for r in rows], ['[40,00]', '[50,00]'])
         self.assertEqual(rows[0][1], (20.0, 0.0))
         self.assertEqual(rows[0][3], (0, 2, 0, 0, 40, 0, 5))
-
-    def test_snap_tolerance_follows_scale(self):
-        self.assertAlmostEqual(module._snap_tolerance(SimpleNamespace(scale=1000.0)), 3.175)
-        self.assertEqual(module._snap_tolerance(SimpleNamespace(scale=0)), 2.0)
-        self.assertEqual(module._snap_tolerance(object()), 2.0)
 
     # tool ---------------------------------------------------------------
     def test_two_clicks_snap_and_create_separate_visible_layer(self):
@@ -92,22 +88,38 @@ class TestMeasure(unittest.TestCase):
         self.assertEqual(self.messages, [])
         self.assertTrue(layer.name.startswith(u'Copy XY - Μετρήσεις'))
 
-    def test_second_measurement_kept_and_same_pair_removes(self):
+    def test_far_clicks_still_snap_to_nearest_vertex(self):
+        self.click(-8, -9)      # well outside, nearest is vertex 0
+        self.click(33, 7)       # nearest is vertex 2 (40,0)
+        self.assertEqual(self.labels(self.measure_layer()), ['[40,00]'])
+        self.assertEqual(self.messages, [])
+
+    def test_remeasuring_keeps_measurement(self):
         self.click(0, 0); self.click(40, 0)
         self.click(40, 0); self.click(40, 30)
         self.assertEqual(self.labels(self.measure_layer()), ['[40,00]', '[30,00]'])
-        self.click(40, 0); self.click(0, 0)  # same pair, reverse order
-        self.assertEqual(self.labels(self.measure_layer()), ['[30,00]'])
+        self.click(40, 0); self.click(0, 0)  # same pair again, reverse order
+        self.assertEqual(self.labels(self.measure_layer()), ['[40,00]', '[30,00]'])
         self.click(40, 30); self.click(40, 0)
-        self.assertIsNone(self.measure_layer())
+        self.assertEqual(self.labels(self.measure_layer()), ['[40,00]', '[30,00]'])
 
-    def test_click_away_from_vertex_shows_message_and_resets(self):
-        self.click(0, 0)
-        self.click(10, 15)  # far from every vertex
-        self.assertEqual(len(self.messages), 1)
-        self.assertIn(u'κορυφή', self.messages[0])
-        self.click(40, 30)  # becomes a new FIRST click, not a pair with (0,0)
+    def test_remeasuring_refreshes_values_from_current_geometry(self):
+        self.click(0, 0); self.click(40, 0)
+        self.vertices = [(-20, 0), (20, 0), (40, 0), (40, 30), (0, 30)]
+        self.click(40, 0); self.click(40, 30)
+        self.assertEqual(self.labels(self.measure_layer()), ['[60,00]', '[30,00]'])
+
+    def test_shift_on_second_click_removes(self):
+        self.click(0, 0); self.click(40, 0)
+        self.click(40, 0); self.click(40, 30)
+        self.click(40, 0); self.tool.onMouseDownMap(0, 0, 1, 1)
+        self.assertEqual(self.labels(self.measure_layer()), ['[30,00]'])
+        self.click(40, 30); self.tool.onMouseDownMap(40, 0, 1, 1)
         self.assertIsNone(self.measure_layer())
+        # Shift-removing a pair that does not exist creates nothing.
+        self.click(0, 0); self.tool.onMouseDownMap(40, 30, 1, 1)
+        self.assertIsNone(self.measure_layer())
+        self.assertEqual(self.messages, [])
 
     def test_same_vertex_twice_and_right_click_do_nothing(self):
         self.click(0, 0); self.click(0.5, 0.5)

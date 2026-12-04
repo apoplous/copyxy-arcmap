@@ -2,7 +2,7 @@
 """
 Copy XY - Native Lite
 ArcGIS Desktop 10.1 / Python 2.7
-Version 1.12.0
+Version 1.12.1
 
 Design goal:
 Keep the tool minimal and responsive.
@@ -1567,7 +1567,6 @@ COPYXY_MEASURE_FIELDS = [
     ("X2", "DOUBLE"), ("Y2", "DOUBLE"),
     ("NV", "LONG"),
 ]
-COPYXY_MEASURE_SNAP_PIXELS = 12
 
 
 def _measure_temp_basename(source_layer, oid):
@@ -1651,12 +1650,17 @@ def _resolve_measure_pairs(stored, vertices):
     return result
 
 
-def _toggle_measure_pair(pairs, a, b):
-    """Add the pair, or remove it if it already exists (unordered)."""
+def _add_measure_pair(pairs, a, b):
+    """Add the pair (unordered). Measuring an existing pair keeps it."""
     key = (min(a, b), max(a, b))
     if key in pairs:
-        return [p for p in pairs if p != key]
+        return list(pairs)
     return list(pairs) + [key]
+
+
+def _remove_measure_pair(pairs, a, b):
+    key = (min(a, b), max(a, b))
+    return [p for p in pairs if p != key]
 
 
 def _measure_label_rows(vertices, pairs):
@@ -1672,21 +1676,12 @@ def _measure_label_rows(vertices, pairs):
     return rows
 
 
-def _snap_tolerance(df):
-    """Snap distance in map units (metres) for COPYXY_MEASURE_SNAP_PIXELS."""
-    try:
-        scale = float(df.scale)
-        if scale > 0 and scale == scale:
-            return COPYXY_MEASURE_SNAP_PIXELS * 0.0254 / 96.0 * scale
-    except:
-        pass
-    return 2.0
-
-
-def _add_or_remove_measurement(source_layer, oid, geometry, desc, a, b):
+def _add_or_remove_measurement(source_layer, oid, geometry, desc, a, b, remove=False):
     mxd = arcpy.mapping.MapDocument("CURRENT")
     df = mxd.activeDataFrame
     old_measure = _matching_measure_layer(mxd, df, source_layer, oid)
+    if remove and old_measure is None:
+        return
     if old_measure is not None and not _layer_lock_free(old_measure):
         _message(
             u"Το layer μετρήσεων χρησιμοποιείται ήδη. Ολοκληρώστε το "
@@ -1698,7 +1693,11 @@ def _add_or_remove_measurement(source_layer, oid, geometry, desc, a, b):
     vertices = _extract_vertices(geometry)
     spatial_ref = _ensure_metric_projected(desc)
     stored = _read_measure_pairs(old_measure) if old_measure is not None else []
-    pairs = _toggle_measure_pair(_resolve_measure_pairs(stored, vertices), a, b)
+    current = _resolve_measure_pairs(stored, vertices)
+    if remove:
+        pairs = _remove_measure_pair(current, a, b)
+    else:
+        pairs = _add_measure_pair(current, a, b)
 
     if pairs:
         # Measuring is explicit, so the measurement layer is shown.
@@ -1719,8 +1718,10 @@ def _add_or_remove_measurement(source_layer, oid, geometry, desc, a, b):
 class MeasureTool(object):
     """Map tool: click two vertices of the selected polygon to measure.
 
-    Clicks snap to the nearest vertex within a few pixels. Clicking the same
-    pair again removes that measurement. Silent on success.
+    Every click snaps to the NEAREST vertex of the selected polygon, with no
+    distance limit (only that polygon's vertices are candidates). Measuring
+    an existing pair keeps it and refreshes all values. Holding Shift on the
+    second click removes that pair. Silent on success.
     """
 
     def __init__(self):
@@ -1736,23 +1737,19 @@ class MeasureTool(object):
         if button != 1:
             return
         try:
-            self._handle_click(x, y)
+            self._handle_click(x, y, shift)
         except Exception as ex:
             self._first = None
             _message(unicode(ex), u"Copy XY")
 
-    def _handle_click(self, x, y):
+    def _handle_click(self, x, y, shift=0):
         source_layer, oid, geometry, desc = _find_single_selected_polygon()
         _ensure_metric_projected(desc)
         vertices = _extract_vertices(geometry)
-        df = arcpy.mapping.MapDocument("CURRENT").activeDataFrame
-        index, distance = _nearest_vertex(vertices, (x, y))
-        if index is None or distance > _snap_tolerance(df):
+        index = _nearest_vertex(vertices, (x, y))[0]
+        if index is None:
             self._first = None
-            raise ValueError(
-                u"Δεν βρέθηκε κορυφή του επιλεγμένου πολυγώνου κοντά στο κλικ.\n\n"
-                u"Κάντε κλικ πάνω σε κορυφή."
-            )
+            return
         key = (_source_path(source_layer), oid)
         if self._first is None or self._first[0] != key:
             self._first = (key, index)
@@ -1761,7 +1758,12 @@ class MeasureTool(object):
         self._first = None
         if first_index == index:
             return
-        _add_or_remove_measurement(source_layer, oid, geometry, desc, first_index, index)
+        try:
+            remove = bool(int(shift) & 1)  # Shift held on the second click
+        except:
+            remove = False
+        _add_or_remove_measurement(source_layer, oid, geometry, desc,
+                                   first_index, index, remove)
 
 
 class SideLengthsButton(object):
@@ -1884,16 +1886,18 @@ class HelpButton(object):
             u"Πατήστε ξανά για ενημέρωση των μηκών μετά από αλλαγές στο πολύγωνο.\n"
             u"Για απόκρυψη, ξετσεκάρετε το layer στο Table of Contents.\n"
             u"Η επιλογή είναι ανεξάρτητη από τις αποστάσεις στις αντιγραφές.\n\n"
-            u"Απόσταση: Ενεργοποιεί εργαλείο. Κάντε κλικ σε δύο κορυφές του\n"
-            u"επιλεγμένου πολυγώνου: η απόσταση εμφανίζεται σε αγκύλες, π.χ. [60,00],\n"
-            u"στο layer «Μετρήσεις». Τα ίδια δύο σημεία ξανά σβήνουν τη μέτρηση.\n"
+            u"Απόσταση: Ενεργοποιεί εργαλείο. Κάντε κλικ κοντά σε δύο κορυφές του\n"
+            u"επιλεγμένου πολυγώνου (πιάνει πάντα την κοντινότερη κορυφή): η απόσταση\n"
+            u"εμφανίζεται σε αγκύλες, π.χ. [60,00], στο layer «Μετρήσεις».\n"
+            u"Για διαγραφή μιας μέτρησης: κρατήστε Shift στο δεύτερο κλικ.\n"
+            u"Για διαγραφή όλων: Remove το layer «Μετρήσεις».\n"
             u"Το «Μήκη πλευρών» ενημερώνει και τις μετρήσεις μετά από αλλαγές.\n\n"
             u"Σημείο XY: Ενεργοποιεί εργαλείο. Κάντε αριστερό κλικ οπουδήποτε στον\n"
             u"χάρτη και οι συντεταγμένες X και Y του σημείου αντιγράφονται στο\n"
             u"Clipboard (σύστημα του ενεργού data frame). Δεν εμφανίζεται μήνυμα.\n\n"
             u"Πληροφορίες: Εμφανίζει layer, OID, πλήθος κορυφών, εμβαδόν σε m²\n"
             u"και περίμετρο σε m για το επιλεγμένο πολύγωνο.\n\n"
-            u"Copy XY 1.12.0\n"
+            u"Copy XY 1.12.1\n"
             u"D.T. — 2026",
             u"Copy XY - Βοήθεια"
         )
