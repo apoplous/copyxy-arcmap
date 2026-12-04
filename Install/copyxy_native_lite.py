@@ -2,7 +2,7 @@
 """
 Copy XY - Native Lite
 ArcGIS Desktop 10.1 / Python 2.7
-Version 1.11.1
+Version 1.12.0
 
 Design goal:
 Keep the tool minimal and responsive.
@@ -1362,7 +1362,7 @@ def _matching_length_layer(mxd, df, source_layer, oid):
     return None
 
 
-def _configure_length_labels(layer):
+def _configure_length_labels(layer, visible=True):
     """Hide midpoint features, retaining the template's dynamic text labels.
 
     ArcMap draws feature geography and dynamic labels separately. Do not turn
@@ -1383,41 +1383,36 @@ def _configure_length_labels(layer):
         label_class.expression = "[POINT_NAME]"
         label_class.showClassLabels = True
     layer.showLabels = True
-    layer.visible = True
+    layer.visible = bool(visible)
 
 
-def _refresh_side_lengths():
-    """Show/refresh this polygon's side lengths from its CURRENT geometry.
+def _layer_lock_free(layer):
+    try:
+        return bool(arcpy.TestSchemaLock(layer.dataSource))
+    except:
+        return False
 
-    Every press rebuilds the overlay (there is no hide step: the user can
-    simply uncheck the layer in the TOC). Source polygons remain read-only.
+
+def _layer_is_visible(layer, default=True):
+    if layer is None:
+        return default
+    try:
+        return bool(layer.visible)
+    except:
+        return default
+
+
+def _build_label_overlay(mxd, df, source_layer, oid, spatial_ref, basename,
+                         prefix, label_rows, extra_fields, old_layer, visible):
+    """Create one hidden-marker label overlay and replace old_layer with it.
+
+    label_rows: (POINT_NO, (x, y), label_text, extra_values_tuple).
+    extra_fields: [(field_name, field_type), ...] matching extra_values.
+    A fresh isolated folder is used every time (never the edit workspace).
+    The old overlay is removed only after the new one is in the map.
     """
-    source_layer, oid, geometry, desc = _find_single_selected_polygon()
-    mxd = arcpy.mapping.MapDocument("CURRENT")
-    df = mxd.activeDataFrame
-    old_layer = _matching_length_layer(mxd, df, source_layer, oid)
-
-    if old_layer is not None:
-        # The new overlay is built in a fresh folder; the old one is removed
-        # only afterwards. Refuse early if its data is locked, so we never
-        # leave two overlays for the same polygon.
-        try:
-            can_refresh = arcpy.TestSchemaLock(old_layer.dataSource)
-        except:
-            can_refresh = False
-        if not can_refresh:
-            _message(
-                u"Το layer μηκών χρησιμοποιείται ήδη. Ολοκληρώστε το "
-                u"editing σε αυτό το layer και ξαναδοκιμάστε.",
-                u"Copy XY"
-            )
-            return
-
-    vertices = _extract_vertices(geometry)
-    spatial_ref = _ensure_metric_projected(desc)
     if not os.path.isdir(COPYXY_VERTICES_TEMP_DIR):
         os.makedirs(COPYXY_VERTICES_TEMP_DIR)
-    basename = _length_temp_basename(source_layer, oid)
     workspace = tempfile.mkdtemp(prefix=basename + "_", dir=COPYXY_VERTICES_TEMP_DIR)
     shapefile = os.path.join(workspace, basename + ".shp")
     normalized = unicode(shapefile).lower().replace("/", "\\")
@@ -1436,10 +1431,13 @@ def _refresh_side_lengths():
         )
         arcpy.AddField_management(shapefile, "POINT_NO", "LONG")
         arcpy.AddField_management(shapefile, "POINT_NAME", "TEXT", "", "", 40)
-        cursor = arcpy.da.InsertCursor(shapefile, ["SHAPE@XY", "POINT_NO", "POINT_NAME"])
+        for field_name, field_type in extra_fields:
+            arcpy.AddField_management(shapefile, field_name, field_type)
+        fields = ["SHAPE@XY", "POINT_NO", "POINT_NAME"] + [f[0] for f in extra_fields]
+        cursor = arcpy.da.InsertCursor(shapefile, fields)
         try:
-            for index, xy, label in _side_midpoint_labels(vertices):
-                cursor.insertRow([xy, index, label])
+            for index, xy, label, extra in label_rows:
+                cursor.insertRow([xy, index, label] + list(extra))
         finally:
             del cursor
 
@@ -1448,11 +1446,11 @@ def _refresh_side_lengths():
         pending_layer = arcpy.mapping.Layer(COPYXY_VERTICES_TEMPLATE)
         pending_layer.replaceDataSource(workspace, "SHAPEFILE_WORKSPACE", basename, True)
         if pending_layer.isBroken:
-            raise RuntimeError(u"Δεν ήταν δυνατή η σύνδεση του layer μηκών.")
-        pending_layer.name = (COPYXY_SIDE_LAYER_PREFIX + u" - " +
+            raise RuntimeError(u"Δεν ήταν δυνατή η σύνδεση του layer ετικετών.")
+        pending_layer.name = (prefix + u" - " +
                               unicode(source_layer.name) + u" - " + unicode(oid))
         # Configure BEFORE insertion to avoid even a transient visible marker.
-        _configure_length_labels(pending_layer)
+        _configure_length_labels(pending_layer, visible)
         arcpy.mapping.AddLayer(df, pending_layer, "TOP")
         for candidate in arcpy.mapping.ListLayers(mxd, "", df):
             try:
@@ -1463,8 +1461,8 @@ def _refresh_side_lengths():
                 added_layer = candidate
                 break
         if added_layer is None:
-            raise RuntimeError(u"Το layer μηκών δεν προστέθηκε στον χάρτη.")
-        _configure_length_labels(added_layer)
+            raise RuntimeError(u"Το layer ετικετών δεν προστέθηκε στον χάρτη.")
+        _configure_length_labels(added_layer, visible)
         if old_layer is not None:
             if not _remove_vertex_layer_and_data(df, old_layer):
                 # Never leave two visible overlays for the same polygon.
@@ -1485,8 +1483,6 @@ def _refresh_side_lengths():
                 arcpy.mapping.RemoveLayer(df, candidate)
             except:
                 retained = True
-        pending_layer = None
-        added_layer = None
         if not retained:
             try:
                 if arcpy.Exists(shapefile):
@@ -1498,9 +1494,274 @@ def _refresh_side_lengths():
         if old_setting is not None:
             arcpy.env.addOutputsToMap = old_setting
 
+
+def _length_label_rows(vertices):
+    return [(index, xy, label, ()) for index, xy, label in _side_midpoint_labels(vertices)]
+
+
+def _refresh_side_lengths():
+    """Show/refresh side lengths AND measurements from the CURRENT geometry.
+
+    Every press rebuilds the overlays (no hide step: the user unchecks a
+    layer in the TOC). Each existing layer keeps its checked/unchecked state;
+    a first-time side-length layer is visible. Source polygons are read-only.
+    """
+    source_layer, oid, geometry, desc = _find_single_selected_polygon()
+    mxd = arcpy.mapping.MapDocument("CURRENT")
+    df = mxd.activeDataFrame
+    old_length = _matching_length_layer(mxd, df, source_layer, oid)
+    old_measure = _matching_measure_layer(mxd, df, source_layer, oid)
+
+    for old in (old_length, old_measure):
+        # Refuse early if old data is locked, so we never leave duplicates.
+        if old is not None and not _layer_lock_free(old):
+            _message(
+                u"Το layer μηκών ή μετρήσεων χρησιμοποιείται ήδη. "
+                u"Ολοκληρώστε το editing σε αυτό το layer και ξαναδοκιμάστε.",
+                u"Copy XY"
+            )
+            return
+
+    vertices = _extract_vertices(geometry)
+    spatial_ref = _ensure_metric_projected(desc)
+    stored = _read_measure_pairs(old_measure) if old_measure is not None else []
+
+    _build_label_overlay(
+        mxd, df, source_layer, oid, spatial_ref,
+        _length_temp_basename(source_layer, oid), COPYXY_SIDE_LAYER_PREFIX,
+        _length_label_rows(vertices), [], old_length,
+        _layer_is_visible(old_length, True)
+    )
+
+    if old_measure is not None:
+        pairs = _resolve_measure_pairs(stored, vertices)
+        if pairs:
+            _build_label_overlay(
+                mxd, df, source_layer, oid, spatial_ref,
+                _measure_temp_basename(source_layer, oid), COPYXY_MEASURE_LAYER_PREFIX,
+                _measure_label_rows(vertices, pairs), COPYXY_MEASURE_FIELDS,
+                old_measure, _layer_is_visible(old_measure, True)
+            )
+        elif not _remove_vertex_layer_and_data(df, old_measure):
+            old_measure.visible = False
+
     arcpy.RefreshTOC()
     arcpy.RefreshActiveView()
     # No success message: the lengths are visible on the map.
+
+
+# ---------------------------------------------------------------------------
+# Measurements between two vertices of the selected polygon.
+# A measurement stores WHICH vertices it joins (0-based indices), the vertex
+# count at that time and the last known positions. On refresh, if the count
+# is unchanged the indices are used (so a moved vertex updates the value);
+# if vertices were added/removed, each end is re-matched to the nearest
+# vertex silently. Measurements live in their own layer, separate from the
+# side lengths, so either can be unchecked.
+# ---------------------------------------------------------------------------
+
+COPYXY_MEASURE_LAYER_PREFIX = u"Copy XY - Μετρήσεις"
+COPYXY_MEASURE_FIELDS = [
+    ("V1", "LONG"), ("V2", "LONG"),
+    ("X1", "DOUBLE"), ("Y1", "DOUBLE"),
+    ("X2", "DOUBLE"), ("Y2", "DOUBLE"),
+    ("NV", "LONG"),
+]
+COPYXY_MEASURE_SNAP_PIXELS = 12
+
+
+def _measure_temp_basename(source_layer, oid):
+    key = (_source_path(source_layer) + u"|" + unicode(oid)).encode("utf-8")
+    return "copyxy_msr_" + hashlib.md5(key).hexdigest()[:12]
+
+
+def _is_our_measure_layer(candidate):
+    try:
+        if not candidate.isFeatureLayer:
+            return False
+        ds = unicode(candidate.dataSource).lower().replace("/", "\\")
+        root = unicode(COPYXY_VERTICES_TEMP_DIR).lower().replace("/", "\\")
+        name = ds.rsplit("\\", 1)[-1]
+        return (ds.startswith(root + "\\") and
+                name.startswith("copyxy_msr_") and name.endswith(".shp"))
+    except:
+        return False
+
+
+def _matching_measure_layer(mxd, df, source_layer, oid):
+    expected = _measure_temp_basename(source_layer, oid).lower() + ".shp"
+    for candidate in arcpy.mapping.ListLayers(mxd, "", df):
+        if not _is_our_measure_layer(candidate):
+            continue
+        ds = unicode(candidate.dataSource).lower().replace("/", "\\")
+        if ds.rsplit("\\", 1)[-1] == expected:
+            return candidate
+    return None
+
+
+def _read_measure_pairs(layer):
+    """Read stored measurements: [(v1, v2, (x1, y1), (x2, y2), nv), ...]."""
+    names = [f[0] for f in COPYXY_MEASURE_FIELDS]
+    result = []
+    try:
+        with arcpy.da.SearchCursor(layer.dataSource, names) as cursor:
+            for row in cursor:
+                result.append((
+                    int(row[0]), int(row[1]),
+                    (float(row[2]), float(row[3])),
+                    (float(row[4]), float(row[5])),
+                    int(row[6])
+                ))
+    except Exception:
+        raise RuntimeError(
+            u"Δεν ήταν δυνατή η ανάγνωση των υπαρχουσών μετρήσεων. "
+            u"Δεν έγινε καμία αλλαγή."
+        )
+    return result
+
+
+def _nearest_vertex(vertices, xy):
+    best = None
+    best_d2 = None
+    for index, (vx, vy) in enumerate(vertices):
+        d2 = (vx - xy[0]) * (vx - xy[0]) + (vy - xy[1]) * (vy - xy[1])
+        if best_d2 is None or d2 < best_d2:
+            best, best_d2 = index, d2
+    return best, (best_d2 ** 0.5 if best_d2 is not None else None)
+
+
+def _resolve_measure_pairs(stored, vertices):
+    """Map stored measurements onto the current vertices (silently)."""
+    count = len(vertices)
+    result = []
+    seen = set()
+    for v1, v2, p1, p2, nv in stored:
+        if nv == count and 0 <= v1 < count and 0 <= v2 < count:
+            a, b = v1, v2
+        else:
+            a = _nearest_vertex(vertices, p1)[0]
+            b = _nearest_vertex(vertices, p2)[0]
+        if a is None or b is None or a == b:
+            continue
+        key = (min(a, b), max(a, b))
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(key)
+    return result
+
+
+def _toggle_measure_pair(pairs, a, b):
+    """Add the pair, or remove it if it already exists (unordered)."""
+    key = (min(a, b), max(a, b))
+    if key in pairs:
+        return [p for p in pairs if p != key]
+    return list(pairs) + [key]
+
+
+def _measure_label_rows(vertices, pairs):
+    count = len(vertices)
+    rows = []
+    for number, (a, b) in enumerate(pairs, 1):
+        x1, y1 = vertices[a]
+        x2, y2 = vertices[b]
+        length = ((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) ** 0.5
+        text = u"[" + ("%.2f" % length).replace(".", ",") + u"]"
+        center = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+        rows.append((number, center, text, (a, b, x1, y1, x2, y2, count)))
+    return rows
+
+
+def _snap_tolerance(df):
+    """Snap distance in map units (metres) for COPYXY_MEASURE_SNAP_PIXELS."""
+    try:
+        scale = float(df.scale)
+        if scale > 0 and scale == scale:
+            return COPYXY_MEASURE_SNAP_PIXELS * 0.0254 / 96.0 * scale
+    except:
+        pass
+    return 2.0
+
+
+def _add_or_remove_measurement(source_layer, oid, geometry, desc, a, b):
+    mxd = arcpy.mapping.MapDocument("CURRENT")
+    df = mxd.activeDataFrame
+    old_measure = _matching_measure_layer(mxd, df, source_layer, oid)
+    if old_measure is not None and not _layer_lock_free(old_measure):
+        _message(
+            u"Το layer μετρήσεων χρησιμοποιείται ήδη. Ολοκληρώστε το "
+            u"editing σε αυτό το layer και ξαναδοκιμάστε.",
+            u"Copy XY"
+        )
+        return
+
+    vertices = _extract_vertices(geometry)
+    spatial_ref = _ensure_metric_projected(desc)
+    stored = _read_measure_pairs(old_measure) if old_measure is not None else []
+    pairs = _toggle_measure_pair(_resolve_measure_pairs(stored, vertices), a, b)
+
+    if pairs:
+        # Measuring is explicit, so the measurement layer is shown.
+        _build_label_overlay(
+            mxd, df, source_layer, oid, spatial_ref,
+            _measure_temp_basename(source_layer, oid), COPYXY_MEASURE_LAYER_PREFIX,
+            _measure_label_rows(vertices, pairs), COPYXY_MEASURE_FIELDS,
+            old_measure, True
+        )
+    elif old_measure is not None:
+        if not _remove_vertex_layer_and_data(df, old_measure):
+            old_measure.visible = False
+
+    arcpy.RefreshTOC()
+    arcpy.RefreshActiveView()
+
+
+class MeasureTool(object):
+    """Map tool: click two vertices of the selected polygon to measure.
+
+    Clicks snap to the nearest vertex within a few pixels. Clicking the same
+    pair again removes that measurement. Silent on success.
+    """
+
+    def __init__(self):
+        self.enabled = True
+        self.checked = False
+        self.cursor = 3  # crosshair
+        self._first = None
+
+    def deactivate(self):
+        self._first = None
+
+    def onMouseDownMap(self, x, y, button, shift):
+        if button != 1:
+            return
+        try:
+            self._handle_click(x, y)
+        except Exception as ex:
+            self._first = None
+            _message(unicode(ex), u"Copy XY")
+
+    def _handle_click(self, x, y):
+        source_layer, oid, geometry, desc = _find_single_selected_polygon()
+        _ensure_metric_projected(desc)
+        vertices = _extract_vertices(geometry)
+        df = arcpy.mapping.MapDocument("CURRENT").activeDataFrame
+        index, distance = _nearest_vertex(vertices, (x, y))
+        if index is None or distance > _snap_tolerance(df):
+            self._first = None
+            raise ValueError(
+                u"Δεν βρέθηκε κορυφή του επιλεγμένου πολυγώνου κοντά στο κλικ.\n\n"
+                u"Κάντε κλικ πάνω σε κορυφή."
+            )
+        key = (_source_path(source_layer), oid)
+        if self._first is None or self._first[0] != key:
+            self._first = (key, index)
+            return
+        first_index = self._first[1]
+        self._first = None
+        if first_index == index:
+            return
+        _add_or_remove_measurement(source_layer, oid, geometry, desc, first_index, index)
 
 
 class SideLengthsButton(object):
@@ -1623,12 +1884,16 @@ class HelpButton(object):
             u"Πατήστε ξανά για ενημέρωση των μηκών μετά από αλλαγές στο πολύγωνο.\n"
             u"Για απόκρυψη, ξετσεκάρετε το layer στο Table of Contents.\n"
             u"Η επιλογή είναι ανεξάρτητη από τις αποστάσεις στις αντιγραφές.\n\n"
+            u"Απόσταση: Ενεργοποιεί εργαλείο. Κάντε κλικ σε δύο κορυφές του\n"
+            u"επιλεγμένου πολυγώνου: η απόσταση εμφανίζεται σε αγκύλες, π.χ. [60,00],\n"
+            u"στο layer «Μετρήσεις». Τα ίδια δύο σημεία ξανά σβήνουν τη μέτρηση.\n"
+            u"Το «Μήκη πλευρών» ενημερώνει και τις μετρήσεις μετά από αλλαγές.\n\n"
             u"Σημείο XY: Ενεργοποιεί εργαλείο. Κάντε αριστερό κλικ οπουδήποτε στον\n"
             u"χάρτη και οι συντεταγμένες X και Y του σημείου αντιγράφονται στο\n"
             u"Clipboard (σύστημα του ενεργού data frame). Δεν εμφανίζεται μήνυμα.\n\n"
             u"Πληροφορίες: Εμφανίζει layer, OID, πλήθος κορυφών, εμβαδόν σε m²\n"
             u"και περίμετρο σε m για το επιλεγμένο πολύγωνο.\n\n"
-            u"Copy XY 1.11.1\n"
+            u"Copy XY 1.12.0\n"
             u"D.T. — 2026",
             u"Copy XY - Βοήθεια"
         )

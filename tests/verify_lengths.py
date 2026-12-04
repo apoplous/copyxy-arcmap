@@ -84,7 +84,7 @@ class TestLengths(unittest.TestCase):
         self.assertEqual(len(fake.layers), 1)
         self.assertEqual([row[2] for row in fake.layers[0].rows], ['6,00', '8,00', '6,00', '8,00'])
 
-    def test_refresh_keeps_user_unchecked_overlay_from_blocking(self):
+    def test_refresh_keeps_user_unchecked_state(self):
         fake = fixture.FakeArcPy([])
         module.arcpy = fake
         module._message = lambda *args, **kwargs: None
@@ -94,6 +94,10 @@ class TestLengths(unittest.TestCase):
         module._refresh_side_lengths()
         self.assertNotIn(overlay, fake.layers)
         self.assertEqual(len(fake.layers), 1)
+        # Refreshed in the background, but it stays unchecked.
+        self.assertFalse(fake.layers[0].visible)
+        fake.layers[0].visible = True
+        module._refresh_side_lengths()
         self.assertTrue(fake.layers[0].visible)
 
     def test_multiple_polygons_independent_of_copy_distance_option(self):

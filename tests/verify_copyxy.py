@@ -135,7 +135,7 @@ class Validate(unittest.TestCase):
         self.assertFalse(removed)
         changed = [name for name in before if name in after and before[name] != after[name]]
         self.assertEqual(set(changed), {'HelpButton', '_create_vertex_layer'})
-        self.assertEqual(set(after) - set(before), {'_ensure_metric_projected', '_side_midpoint_labels', '_length_temp_basename', '_is_our_length_layer', '_matching_length_layer', '_configure_length_labels', '_refresh_side_lengths', 'SideLengthsButton', '_pick_point_text', 'PickPointTool'})
+        self.assertEqual(set(after) - set(before), {'_ensure_metric_projected', '_side_midpoint_labels', '_length_temp_basename', '_is_our_length_layer', '_matching_length_layer', '_configure_length_labels', '_refresh_side_lengths', 'SideLengthsButton', '_pick_point_text', 'PickPointTool', '_layer_lock_free', '_layer_is_visible', '_build_label_overlay', '_length_label_rows', '_measure_temp_basename', '_is_our_measure_layer', '_matching_measure_layer', '_read_measure_pairs', '_nearest_vertex', '_resolve_measure_pairs', '_toggle_measure_pair', '_measure_label_rows', '_snap_tolerance', '_add_or_remove_measurement', 'MeasureTool'})
         driver.Driver(pygram.python_grammar, convert=pytree.convert).parse_string(source)
         prohibited = (ast.JoinedStr, ast.AnnAssign, ast.AsyncFunctionDef, ast.NamedExpr)
         self.assertFalse(any(isinstance(n, prohibited) for n in ast.walk(new)))
